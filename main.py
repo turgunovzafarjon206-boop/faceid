@@ -176,12 +176,16 @@ async def main():
         await bot.set_my_commands([
             BotCommand(command="jarima", description="Filial jarimalari: /jarima Filial oy"),
             BotCommand(command="jamoa", description="Filial xodimlari: /jamoa Filial"),
+            BotCommand(command="hafta", description="Shu hafta kech qolgan / vaqtli ketganlar"),
+            BotCommand(command="oy", description="Shu oy kech qolgan / vaqtli ketganlar"),
         ], scope=BotCommandScopeAllGroupChats())
         await bot.set_my_commands([
             BotCommand(command="start", description="Boshlash"),
             BotCommand(command="admin", description="Admin panel"),
             BotCommand(command="jarima", description="Filial jarimalari (admin)"),
             BotCommand(command="jamoa", description="Filial xodimlari (admin)"),
+            BotCommand(command="hafta", description="Haftalik kech qolgan / vaqtli ketganlar (admin)"),
+            BotCommand(command="oy", description="Oylik kech qolgan / vaqtli ketganlar (admin)"),
             BotCommand(command="id", description="Telegram ID"),
             BotCommand(command="yangilash", description="Menyuni hammaga yangilash (admin)"),
         ], scope=BotCommandScopeAllPrivateChats())

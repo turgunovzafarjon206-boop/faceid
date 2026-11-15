@@ -845,3 +845,94 @@ async def maybe_send_late_alert(bot, emp, etype, ts):
     except Exception as e:
         import logging
         logging.getLogger("late_alert").warning("Kechikish xabari xatosi: %s", e)
+
+
+
+# ==================== /hafta va /oy: kech qolgan va erta ketganlar ro'yxati ====================
+def short_date(day):
+    d = dt.datetime.strptime(day, "%Y-%m-%d")
+    return f"{d.day}-{UZ_MONTHS[d.month]} ({UZ_WEEKDAYS[d.weekday()][:3]})"
+
+
+def _mins_label(m):
+    return f"{m} daqiqa" if m < 60 else f"{m} daqiqa ({fmt_duration(m)})"
+
+
+async def discipline_lists(emps, day_from, day_to):
+    """Belgilangan ish vaqti bo'yicha: kech qolishlar va erta ketishlar (har biri alohida).
+    Qaytaradi: (late, early) — {emp_id: (emp, [(day, ish_vaqti, haqiqiy_vaqt, daqiqa), ...])}.
+    Guruh xabarlaridagi qoidalar bilan bir xil: grafiksiz / kechikishi hisoblanmaydiganlar,
+    kechirimli kunlar va ustozlarning dars jadvali bo'yicha kunlari kirmaydi."""
+    now = dt.datetime.now(TZ)
+    today, now_min = now.strftime("%Y-%m-%d"), now.hour * 60 + now.minute
+    late, early = {}, {}
+    for emp in emps:
+        if not emp.get("count_late") or not db.has_schedule(emp):
+            continue
+        rows = await db.events_between(emp["id"], day_from, day_to)
+        if not rows:
+            continue
+        by_day = {}
+        for day, etype, ts in rows:
+            by_day.setdefault(day, []).append((etype, ts))
+        exempt_map = await db.exempt_map_for(emp["id"])
+        ctx = await db.lesson_context(emp)
+        ws, we = _parse_hm(emp["work_start"]), _parse_hm(emp["work_end"])
+        end_min = we.hour * 60 + we.minute
+        night = end_min <= ws.hour * 60 + ws.minute
+        for day in sorted(by_day):
+            evs = by_day[day]
+            r = compute_day(emp, evs)
+            if not r:
+                continue
+            await _apply_schedule(emp, day, r, ctx)
+            if r.get("lesson_based"):
+                continue
+            ex = exempt_map.get(day, "none")
+            _apply_exemption(emp, day, r, exempt_map)
+            if r.get("kechikish_min", 0) > 0 and r.get("kirish"):
+                late.setdefault(emp["id"], (emp, []))[1].append(
+                    (day, emp["work_start"], r["kirish"].strftime("%H:%M"), r["kechikish_min"]))
+            # Erta ketish: kunning oxirgi qaydi 'chiqish' va u ish tugashidan oldin
+            if night or ex is None:
+                continue
+            if day == today and now_min < end_min + 2:
+                continue                  # bugun ish vaqti hali tugamagan
+            times = sorted(((_to_naive(dt.datetime.fromisoformat(ts)), t) for t, ts in evs),
+                           key=lambda x: x[0])
+            last_ts, last_type = times[-1]
+            if last_type != "out":
+                continue
+            diff = end_min - (last_ts.hour * 60 + last_ts.minute)
+            if diff > 0:
+                early.setdefault(emp["id"], (emp, []))[1].append(
+                    (day, emp["work_end"], last_ts.strftime("%H:%M"), diff))
+    return late, early
+
+
+def discipline_text(title, late, early, note=""):
+    def block(data, kind):
+        items = sorted(data.values(), key=lambda x: (-len(x[1]), -sum(i[3] for i in x[1]),
+                                                     db.full_name(x[0]).lower()))
+        out = []
+        for n, (emp, occ) in enumerate(items, 1):
+            total = sum(i[3] for i in occ)
+            pos = f" ({db.position_label(emp)})" if db.position_label(emp) else ""
+            out.append(f"\n{n}. <b>{db.full_name(emp)}</b>{pos} — {len(occ)} marta, jami {fmt_duration(total)}")
+            for day, need, real, mins in occ:
+                if kind == "late":
+                    out.append(f"   • {short_date(day)}: {_mins_label(mins)} kech — ish {need}, keldi {real}")
+                else:
+                    out.append(f"   • {short_date(day)}: {_mins_label(mins)} oldin — ish {need} gacha, ketdi {real}")
+        return out
+
+    lines = [f"📊 <b>{title}</b>"]
+    if note:
+        lines.append(note)
+    n_late = sum(len(v[1]) for v in late.values())
+    lines.append(f"\n⏰ <b>KECH QOLGANLAR</b> — {len(late)} kishi, {n_late} marta")
+    lines += block(late, "late") if late else ["   ✅ Kech qolgan yo'q"]
+    n_early = sum(len(v[1]) for v in early.values())
+    lines.append(f"\n\n🏃 <b>VAQTLI KETGANLAR</b> — {len(early)} kishi, {n_early} marta")
+    lines += block(early, "early") if early else ["   ✅ Vaqtli ketgan yo'q"]
+    return "\n".join(lines)

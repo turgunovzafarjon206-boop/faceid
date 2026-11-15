@@ -2,6 +2,8 @@
 
   /jarima <filial> [oy]   — filial xodimlarining shu oydagi jarimalari
   /jamoa  <filial>        — filial xodimlari ro'yxati
+  /hafta [o'tgan | sana] [filial] — shu haftada kech qolgan va vaqtli ketganlar
+  /oy    [oy] [filial]           — shu oyda kech qolgan va vaqtli ketganlar
 
 Oy ko'rinishlari: sentyabr | sentyabr 2026 | 09.2026 | 2026-09 | (yozilmasa — joriy oy)
 
@@ -220,3 +222,122 @@ async def cmd_jamoa(msg: Message, command: CommandObject):
     linked = sum(1 for e in emps if e["telegram_id"])
     lines.append(f"\n🟢 Botga ulangan: {linked} | 🔴 Ulanmagan: {len(emps) - linked}")
     await _send_long(msg, "\n".join(lines))
+
+
+
+# ==================== /hafta va /oy ====================
+_PREV_WORDS = {"otgan", "oldingi", "otkan", "utgan", "прошлый", "прошлая", "-1"}
+_DATE_RE = re.compile(
+    r"\b(20\d{2}-\d{1,2}-\d{1,2}|\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?|\d{1,2}\s*[- ]\s*[^\W\d_][\w'ʻʼ‘’`]*)")
+
+
+def _parse_week_args(args):
+    """'/hafta' — joriy hafta; 'o'tgan' — o'tgan hafta; sana (10.11, 10-noyabr, 2026-11-10) — o'sha hafta.
+    Qaytaradi: (dushanba, yakshanba, qolgan_matn)."""
+    import admin_handlers
+    text = args or ""
+    today = dt.datetime.now(TZ).date()
+    base = today
+    toks = text.split()
+    rest = [t for t in toks if _norm(t) not in _PREV_WORDS]
+    if len(rest) != len(toks):
+        base = today - dt.timedelta(days=7)
+    text = " ".join(rest)
+    for m in _DATE_RE.finditer(text):
+        days, bad = admin_handlers._parse_days(m.group(0))
+        if days and not bad:
+            base = dt.date.fromisoformat(days[0])
+            text = (text[:m.start()] + text[m.end():]).strip()
+            break
+    mon = base - dt.timedelta(days=base.weekday())
+    return mon, mon + dt.timedelta(days=6), " ".join(text.split())
+
+
+async def _discipline_scope(msg, query, cmd):
+    """Qaysi xodimlar: filial yozilgan bo'lsa — o'sha filial; kech qolganlar guruhida — tanlangan filiallar."""
+    if query:
+        branch, variants = await find_branch(query)
+        if not branch:
+            await msg.answer(_branch_hint(variants, cmd))
+            return None, None
+        return await db.branch_members(branch["id"]), f"🏬 {branch['name']}"
+    emps = await db.list_employees()
+    gid = await db.get_setting("late_group_id")
+    if gid and str(msg.chat.id) == str(gid):
+        emps = [e for e in emps if await reports.late_group_allows(e)]
+        import admin_handlers
+        label = await admin_handlers._lg_branches_label()
+        return emps, (f"🏬 Filiallar: {label}" if label != "hammasi" else "")
+    return emps, ""
+
+
+async def _send_discipline(msg, emps, day_from, day_to, title, note):
+    wait = await msg.answer("⏳ Hisoblanmoqda...")
+    today = dt.datetime.now(TZ).strftime("%Y-%m-%d")
+    late, early = await reports.discipline_lists(emps, day_from, min(day_to, today))
+    try:
+        await wait.delete()
+    except Exception:
+        pass
+    text = reports.discipline_text(title, late, early, note)
+    # Uzun ro'yxatni qator chegarasida bo'lib yuboramiz
+    chunk = ""
+    for line in text.split("\n"):
+        if len(chunk) + len(line) + 1 > 3900:
+            await msg.answer(chunk)
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await msg.answer(chunk)
+
+
+@router.message(Command("hafta"))
+async def cmd_hafta(msg: Message, command: CommandObject):
+    if not await _allowed(msg):
+        return
+    mon, sun, query = _parse_week_args(command.args)
+    emps, note = await _discipline_scope(msg, query, "hafta")
+    if emps is None:
+        return
+    title = (f"Hafta: {mon.day}-{reports.UZ_MONTHS[mon.month]} – "
+             f"{sun.day}-{reports.UZ_MONTHS[sun.month]} {sun.year}")
+    await _send_discipline(msg, emps, mon.isoformat(), sun.isoformat(), title, note)
+
+
+@router.message(Command("oy"))
+async def cmd_oy(msg: Message, command: CommandObject):
+    if not await _allowed(msg):
+        return
+    args = command.args or ""
+    toks = args.split()
+    prev = any(_norm(t) in _PREV_WORDS for t in toks)
+    toks = [t for t in toks if _norm(t) not in _PREV_WORDS]
+    # Oy va yil istalgan joyda yozilishi mumkin: "/oy noyabr Uchtepa" yoki "/oy Uchtepa noyabr"
+    now = dt.datetime.now(TZ)
+    month = year = None
+    rest = []
+    for t in toks:
+        m1 = re.fullmatch(r"(\d{1,2})[./-](20\d{2})", t)
+        m2 = re.fullmatch(r"(20\d{2})[./-](\d{1,2})", t)
+        if month is None and m1 and 1 <= int(m1.group(1)) <= 12:
+            month, year = int(m1.group(1)), int(m1.group(2))
+        elif month is None and m2 and 1 <= int(m2.group(2)) <= 12:
+            year, month = int(m2.group(1)), int(m2.group(2))
+        elif year is None and re.fullmatch(r"20\d{2}", t):
+            year = int(t)
+        elif month is None and _month_from_word(t):
+            month = _month_from_word(t)
+        else:
+            rest.append(t)
+    query = " ".join(rest)
+    ym = f"{year or now.year}-{(month or now.month):02d}"
+    if prev:
+        y, m = map(int, ym.split("-"))
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+        ym = f"{y}-{m:02d}"
+    emps, note = await _discipline_scope(msg, query, "oy")
+    if emps is None:
+        return
+    first, last = reports.month_bounds(ym)
+    y, m = ym.split("-")
+    await _send_discipline(msg, emps, first, last, f"Oy: {reports.UZ_MONTHS[int(m)]} {y}", note)
