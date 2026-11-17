@@ -106,7 +106,7 @@ def admin_faceid_kb():
         [InlineKeyboardButton(text="🗓 Dars jadval belgilash (rasm)", callback_data="a:lessonimg")],
         [InlineKeyboardButton(text="📥 Kirish-chiqish yuklash (Excel)", callback_data="a:attxls")],
         [InlineKeyboardButton(text="🚫 Kechikishni hisoblamaslik", callback_data="a:exempt")],
-        [InlineKeyboardButton(text="🚨 Kech qolgan / erta ketganlar guruhi", callback_data="a:lategrp")],
+        [InlineKeyboardButton(text="🚨 Kech qolgan / erta ketganlar guruhlari", callback_data="a:lategrp")],
         [InlineKeyboardButton(text="🕒 Vaqtni o'zgartirish", callback_data="a:settime")],
         [InlineKeyboardButton(text="🔄 Guruh tarixini o'qish", callback_data="a:backfill")],
         [InlineKeyboardButton(text="📊 Hisobot (Excel)", callback_data="a:report")],

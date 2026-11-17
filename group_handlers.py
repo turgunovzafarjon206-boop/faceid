@@ -262,11 +262,11 @@ async def _discipline_scope(msg, query, cmd):
             return None, None
         return await db.branch_members(branch["id"]), f"🏬 {branch['name']}"
     emps = await db.list_employees()
-    gid = await db.get_setting("late_group_id")
-    if gid and str(msg.chat.id) == str(gid):
-        emps = [e for e in emps if await reports.late_group_allows(e)]
+    group = await db.get_late_group_by_chat(msg.chat.id)
+    if group:
+        emps = [e for e in emps if db.late_group_covers(group, e)]
         import admin_handlers
-        label = await admin_handlers._lg_branches_label()
+        label = await admin_handlers.lg_branches_label(group)
         return emps, (f"🏬 Filiallar: {label}" if label != "hammasi" else "")
     return emps, ""
 

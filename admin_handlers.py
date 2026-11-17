@@ -3055,46 +3055,77 @@ async def nosch_action(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
-# ==================== 🚨 Kech qolganlar guruhi ====================
+# ==================== 🚨 Kech qolgan / erta ketganlar guruhlari ====================
+# Bir nechta guruh: har biriga o'z filiallari (masalan «Onlayn + Chorsu» → 1-guruh, «Sergeli + Chorsu» → 2-guruh).
 class LateGroup(StatesGroup):
     wait_id = State()
 
 
-def _lategrp_kb(on):
-    rows = [[InlineKeyboardButton(text="✏️ Guruh ID kiritish", callback_data="lg:set")],
-            [InlineKeyboardButton(text="📝 Kech qolish matni", callback_data="tpl:late"),
-             InlineKeyboardButton(text="📝 Erta ketish matni", callback_data="tpl:early")]]
-    if on:
-        rows.append([InlineKeyboardButton(text="🏬 Filiallarni tanlash", callback_data="lg:br")])
-        rows.append([InlineKeyboardButton(text="🧪 Sinov xabari", callback_data="lg:test")])
-        rows.append([InlineKeyboardButton(text="⛔️ O'chirish", callback_data="lg:off")])
+async def lg_branches_label(group):
+    if not group["branch_ids"]:
+        return "hammasi"
+    names = [b["name"] for b in await db.list_branches() if b["id"] in group["branch_ids"]]
+    if 0 in group["branch_ids"]:
+        names.append("filiali belgilanmaganlar")
+    return ", ".join(names) or "hammasi"
+
+
+async def _lategrp_text():
+    groups = await db.list_late_groups()
+    lines = ["🚨 <b>Kech qolgan / erta ketganlar guruhlari</b>\n",
+             "⏰ Xodim ish vaqtidan <b>kech kelsa</b> — darhol xabar boradi.",
+             "🏃 Ish vaqti tugashidan <b>oldin ketib, qaytib kelmasa</b> — ish vaqti tugagach xabar boradi.",
+             "Har bir guruhga qaysi filiallar xodimlari borishini o'zingiz tanlaysiz. "
+             "Bir filial bir nechta guruhga borishi ham mumkin.\n"]
+    if not groups:
+        lines.append("Holat: ⛔️ hali guruh qo'shilmagan")
+    else:
+        lines.append(f"<b>Guruhlar ({len(groups)}):</b>")
+        for i, g in enumerate(groups, 1):
+            lines.append(f"{i}. <b>{g['title']}</b> — 🏬 {await lg_branches_label(g)}")
+    return "\n".join(lines)
+
+
+async def _lategrp_kb():
+    rows = [[InlineKeyboardButton(text=f"⚙️ {g['title']}"[:60], callback_data=f"lg:g:{g['id']}")]
+            for g in await db.list_late_groups()]
+    rows.append([InlineKeyboardButton(text="➕ Guruh qo'shish", callback_data="lg:set")])
+    rows.append([InlineKeyboardButton(text="📝 Kech qolish matni", callback_data="tpl:late"),
+                 InlineKeyboardButton(text="📝 Erta ketish matni", callback_data="tpl:early")])
     rows.append([InlineKeyboardButton(text="🔙 Orqaga", callback_data="a:fidback")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _lategrp_text():
-    gid = await db.get_setting("late_group_id")
-    title = await db.get_setting("late_group_title")
-    status = (f"✅ Yoqilgan: <b>{title or 'guruh'}</b> (<code>{gid}</code>)\n"
-              f"🏬 Filiallar: {await _lg_branches_label()}" if gid else "⛔️ O'chirilgan")
-    return ("🚨 <b>Kech qolgan / erta ketganlar guruhi</b>\n\n"
-            "⏰ Xodim ish vaqtidan <b>kech kelsa</b> — darhol xabar boradi:\n"
-            "<i>«Ish vaqti 09:00 edi — 09:17 da keldi, 17 daqiqa kech qoldi»</i>\n"
-            "🏃 Ish vaqti tugashidan <b>oldin ketib, qaytib kelmasa</b> — ish vaqti tugagach xabar boradi:\n"
-            "<i>«Ish vaqti 18:00 gacha edi — 16:40 da ketdi, 1 soat 20 daqiqa erta ketdi»</i>\n"
-            "(tushlikka chiqib qaytib kelganlar hisoblanmaydi)\n\n"
-            "• Grafiksiz xodimlar, kechikishi hisoblanmaydiganlar va kechirim berilgan kunlar yuborilmaydi.\n"
-            "• Ustozlarning dars jadvali bo'yicha kunlari yuborilmaydi (faqat Excel'da).\n"
-            "• Har bir xodim uchun kuniga bittadan.\n\n"
-            f"Holat: {status}")
+def _group_kb(g):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🏬 Filiallarni tanlash", callback_data=f"lg:br:{g['id']}")],
+        [InlineKeyboardButton(text="🧪 Sinov xabari", callback_data=f"lg:test:{g['id']}")],
+        [InlineKeyboardButton(text="🗑 Guruhni o'chirish", callback_data=f"lg:del:{g['id']}")],
+        [InlineKeyboardButton(text="🔙 Guruhlar", callback_data="a:lategrp")],
+    ])
+
+
+async def _show_lategrp(target):
+    await target.answer(await _lategrp_text(), reply_markup=await _lategrp_kb())
 
 
 @router.callback_query(F.data == "a:lategrp")
 async def lategrp_menu(cb: CallbackQuery):
     if not is_admin(cb.from_user.id):
         return await cb.answer()
-    on = bool(await db.get_setting("late_group_id"))
-    await cb.message.answer(await _lategrp_text(), reply_markup=_lategrp_kb(on))
+    await _show_lategrp(cb.message)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("lg:g:"))
+async def lategrp_one(cb: CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer()
+    g = await db.get_late_group(int(cb.data.split(":")[2]))
+    if not g:
+        return await cb.answer("Guruh topilmadi", show_alert=True)
+    await cb.message.answer(f"⚙️ <b>{g['title']}</b> (<code>{g['chat_id']}</code>)\n"
+                            f"🏬 Filiallar: {await lg_branches_label(g)}", reply_markup=_group_kb(g))
     await cb.answer()
 
 
@@ -3104,6 +3135,7 @@ async def lategrp_set(cb: CallbackQuery, state: FSMContext):
         return await cb.answer()
     await state.set_state(LateGroup.wait_id)
     await cb.message.answer(
+        "➕ <b>Yangi guruh qo'shish</b>\n"
         "1️⃣ Botni guruhga qo'shing va <b>admin</b> qiling.\n"
         "2️⃣ Guruhda <code>/id</code> deb yozing — bot guruh ID sini aytadi (masalan <code>-1001234567890</code>).\n"
         "3️⃣ Shu ID ni shu yerga yuboring:")
@@ -3114,46 +3146,28 @@ async def lategrp_set(cb: CallbackQuery, state: FSMContext):
 async def lategrp_save(msg: Message, state: FSMContext):
     raw = msg.text.strip().replace(" ", "")
     try:
-        gid = int(raw)
+        chat_id = int(raw)
     except ValueError:
         await msg.answer("❌ ID faqat raqam bo'lishi kerak, masalan: <code>-1001234567890</code>")
         return
     try:
-        chat = await msg.bot.get_chat(gid)
-        await msg.bot.send_message(gid, "✅ Bu guruhga kech qolgan va erta ketgan xodimlar haqida xabar yuboriladi.")
+        chat = await msg.bot.get_chat(chat_id)
+        await msg.bot.send_message(chat_id, "✅ Bu guruhga kech qolgan va erta ketgan xodimlar haqida xabar yuboriladi.")
     except Exception as e:
         await msg.answer(f"❌ Guruhga yozib bo'lmadi: {e}\n\n"
                          "Bot guruhga qo'shilganini va admin ekanini tekshiring, so'ng ID ni qayta yuboring.")
         return
-    await db.set_setting("late_group_id", str(gid))
-    await db.set_setting("late_group_title", getattr(chat, "title", None) or str(gid))
+    title = getattr(chat, "title", None) or str(chat_id)
+    gid = await db.add_late_group(chat_id, title)
     await state.clear()
+    await msg.answer(f"✅ Guruh qo'shildi: <b>{title}</b>")
     if await db.list_branches():
-        await msg.answer(f"✅ Guruh saqlandi: <b>{getattr(chat, 'title', None) or gid}</b>")
-        await _lg_branch_picker(msg, state)
+        await _lg_branch_picker(msg, state, await db.get_late_group(gid))
     else:
-        await msg.answer(await _lategrp_text(), reply_markup=_lategrp_kb(True))
+        await _show_lategrp(msg)
 
 
-# --- Guruhga qaysi filiallar xodimlari yuborilsin ---
-async def _lg_selected():
-    raw = (await db.get_setting("late_group_branches") or "").strip()
-    return {int(x) for x in raw.split(",") if x.strip().lstrip("-").isdigit()}
-
-
-async def _lg_branches_label():
-    sel = await _lg_selected()
-    if not sel:
-        return "hammasi"
-    names = []
-    for b in await db.list_branches():
-        if b["id"] in sel:
-            names.append(b["name"])
-    if 0 in sel:
-        names.append("filiali belgilanmaganlar")
-    return ", ".join(names) or "hammasi"
-
-
+# --- Guruh filiallari ---
 def _lg_branch_kb(branches, sel):
     rows = []
     for b in branches:
@@ -3168,23 +3182,25 @@ def _lg_branch_kb(branches, sel):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _lg_branch_picker(target, state):
-    sel = await _lg_selected()
-    await state.update_data(lgb_sel=list(sel))
+async def _lg_branch_picker(target, state, g):
+    await state.update_data(lgb_sel=list(g["branch_ids"]), lgb_gid=g["id"])
     await target.answer(
-        "🏬 <b>Qaysi filiallar xodimlari bu guruhga yuborilsin?</b>\n"
+        f"🏬 <b>«{g['title']}» guruhiga qaysi filiallar xodimlari yuborilsin?</b>\n"
         "Kerakli filiallarni ☑️ belgilab, «💾 Saqlash» bosing.\n"
         "Hech biri belgilanmasa — hamma filiallar yuboriladi.",
-        reply_markup=_lg_branch_kb(await db.list_branches(), sel))
+        reply_markup=_lg_branch_kb(await db.list_branches(), g["branch_ids"]))
 
 
-@router.callback_query(F.data == "lg:br")
+@router.callback_query(F.data.startswith("lg:br:"))
 async def lategrp_branches(cb: CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
         return await cb.answer()
+    g = await db.get_late_group(int(cb.data.split(":")[2]))
+    if not g:
+        return await cb.answer("Guruh topilmadi", show_alert=True)
     if not await db.list_branches():
         return await cb.answer("Filiallar yo'q — hamma xodimlar yuboriladi", show_alert=True)
-    await _lg_branch_picker(cb.message, state)
+    await _lg_branch_picker(cb.message, state, g)
     await cb.answer()
 
 
@@ -3192,21 +3208,26 @@ async def lategrp_branches(cb: CallbackQuery, state: FSMContext):
 async def lategrp_branch_action(cb: CallbackQuery, state: FSMContext):
     if not is_admin(cb.from_user.id):
         return await cb.answer()
+    data = await state.get_data()
+    gid = data.get("lgb_gid")
+    if not gid:
+        return await cb.answer("Qaytadan oching: 🚨 guruhlar → guruh → 🏬 Filiallarni tanlash", show_alert=True)
     parts = cb.data.split(":")
-    sel = set((await state.get_data()).get("lgb_sel", []))
+    sel = set(data.get("lgb_sel", []))
     if parts[1] == "t":
         sel ^= {int(parts[2])}
     elif parts[1] == "all":
         sel = set()
     elif parts[1] == "save":
-        await db.set_setting("late_group_branches", ",".join(str(x) for x in sorted(sel)))
-        await state.update_data(lgb_sel=[])
+        await db.set_late_group_branches(gid, sel)
+        await state.update_data(lgb_sel=[], lgb_gid=None)
+        g = await db.get_late_group(gid)
         await cb.answer("Saqlandi ✅")
         try:
-            await cb.message.edit_text(f"✅ Filiallar saqlandi: <b>{await _lg_branches_label()}</b>")
+            await cb.message.edit_text(f"✅ «{g['title']}» — filiallar saqlandi: <b>{await lg_branches_label(g)}</b>")
         except Exception:
             pass
-        await cb.message.answer(await _lategrp_text(), reply_markup=_lategrp_kb(True))
+        await _show_lategrp(cb.message)
         return
     await state.update_data(lgb_sel=list(sel))
     try:
@@ -3216,31 +3237,34 @@ async def lategrp_branch_action(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
-@router.callback_query(F.data == "lg:test")
+@router.callback_query(F.data.startswith("lg:test:"))
 async def lategrp_test(cb: CallbackQuery):
     if not is_admin(cb.from_user.id):
         return await cb.answer()
-    gid = await db.get_setting("late_group_id")
-    if not gid:
-        return await cb.answer("Guruh kiritilmagan", show_alert=True)
+    g = await db.get_late_group(int(cb.data.split(":")[2]))
+    if not g:
+        return await cb.answer("Guruh topilmadi", show_alert=True)
     vals = _sample_group_vals()
     late_t = reports.render_group_tpl(await db.get_template("tpl_late", db.DEFAULT_TPL_LATE), vals)
     early_t = reports.render_group_tpl(await db.get_template("tpl_early", db.DEFAULT_TPL_EARLY), vals)
     try:
-        await reports.send_group_html(cb.bot, gid, "🧪 <i>Sinov xabari</i>\n\n" + late_t)
-        await reports.send_group_html(cb.bot, gid, "🧪 <i>Sinov xabari</i>\n\n" + early_t)
+        await reports.send_group_html(cb.bot, g["chat_id"], "🧪 <i>Sinov xabari</i>\n\n" + late_t)
+        await reports.send_group_html(cb.bot, g["chat_id"], "🧪 <i>Sinov xabari</i>\n\n" + early_t)
         await cb.answer("Yuborildi ✅")
     except Exception as e:
         await cb.answer(f"Yuborilmadi: {str(e)[:150]}", show_alert=True)
 
 
-@router.callback_query(F.data == "lg:off")
-async def lategrp_off(cb: CallbackQuery):
+@router.callback_query(F.data.startswith("lg:del:"))
+async def lategrp_delete(cb: CallbackQuery):
     if not is_admin(cb.from_user.id):
         return await cb.answer()
-    await db.set_setting("late_group_id", "")
+    g = await db.get_late_group(int(cb.data.split(":")[2]))
+    if g:
+        await db.delete_late_group(g["id"])
     await cb.answer("O'chirildi")
-    await cb.message.answer(await _lategrp_text(), reply_markup=_lategrp_kb(False))
+    await cb.message.answer(f"🗑 «{g['title'] if g else 'guruh'}» ro'yxatdan olib tashlandi.")
+    await _show_lategrp(cb.message)
 
 
 # ==================== 💼 Lavozimlarni matndan yozish ====================

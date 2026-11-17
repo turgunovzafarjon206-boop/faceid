@@ -1913,3 +1913,85 @@ async def bulk_assign_positions(text):
         ok += 1
         items.append((full_name(emp), newval))
     return {"ok": ok, "not_found": not_found, "many": many, "items": items}
+
+
+# ==================== Kech qolgan / erta ketganlar guruhlari (bir nechta) ====================
+# Har bir guruhga o'z filiallari: masalan «Onlayn + Chorsu» → 1-guruh, «Sergeli + Chorsu» → 2-guruh.
+# branches: '' = hamma filiallar; '3,5' = shu filiallar; 0 = filiali belgilanmaganlar.
+
+async def _ensure_late_groups(db):
+    await db.execute("""CREATE TABLE IF NOT EXISTS late_groups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT UNIQUE NOT NULL,
+        title TEXT, branches TEXT DEFAULT '')""")
+    cur = await db.execute("SELECT COUNT(*) FROM late_groups")
+    if (await cur.fetchone())[0] == 0:
+        # Eski (bitta guruhli) sozlamani ko'chiramiz
+        cur = await db.execute("SELECT key, value FROM settings WHERE key IN "
+                               "('late_group_id','late_group_title','late_group_branches')")
+        old = {k: v for k, v in await cur.fetchall()}
+        if (old.get("late_group_id") or "").strip():
+            await db.execute("INSERT OR IGNORE INTO late_groups(chat_id, title, branches) VALUES(?,?,?)",
+                             (old["late_group_id"].strip(), old.get("late_group_title") or "",
+                              old.get("late_group_branches") or ""))
+            await db.execute("UPDATE settings SET value='' WHERE key='late_group_id'")
+        await db.commit()
+
+
+def _lg_row(r):
+    return {"id": r[0], "chat_id": r[1], "title": r[2] or r[1], "branches": r[3] or "",
+            "branch_ids": {int(x) for x in (r[3] or "").split(",") if x.strip().lstrip("-").isdigit()}}
+
+
+async def list_late_groups():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await _ensure_late_groups(db)
+        cur = await db.execute("SELECT id, chat_id, title, branches FROM late_groups ORDER BY id")
+        return [_lg_row(r) for r in await cur.fetchall()]
+
+
+async def get_late_group(gid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await _ensure_late_groups(db)
+        cur = await db.execute("SELECT id, chat_id, title, branches FROM late_groups WHERE id=?", (gid,))
+        r = await cur.fetchone()
+        return _lg_row(r) if r else None
+
+
+async def get_late_group_by_chat(chat_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await _ensure_late_groups(db)
+        cur = await db.execute("SELECT id, chat_id, title, branches FROM late_groups WHERE chat_id=?",
+                               (str(chat_id),))
+        r = await cur.fetchone()
+        return _lg_row(r) if r else None
+
+
+async def add_late_group(chat_id, title):
+    """Guruh qo'shadi (bor bo'lsa — nomini yangilaydi). Qaytaradi: guruh qatori id si."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await _ensure_late_groups(db)
+        await db.execute("INSERT INTO late_groups(chat_id, title, branches) VALUES(?,?,'') "
+                         "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title", (str(chat_id), title))
+        await db.commit()
+        cur = await db.execute("SELECT id FROM late_groups WHERE chat_id=?", (str(chat_id),))
+        return (await cur.fetchone())[0]
+
+
+async def set_late_group_branches(gid, branch_ids):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await _ensure_late_groups(db)
+        await db.execute("UPDATE late_groups SET branches=? WHERE id=?",
+                         (",".join(str(x) for x in sorted(branch_ids)), gid))
+        await db.commit()
+
+
+async def delete_late_group(gid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await _ensure_late_groups(db)
+        await db.execute("DELETE FROM late_groups WHERE id=?", (gid,))
+        await db.commit()
+
+
+def late_group_covers(group, emp):
+    """Xodim shu guruhga tegishlimi (guruh filiallari bo'yicha)."""
+    return not group["branch_ids"] or (emp.get("branch_id") or 0) in group["branch_ids"]

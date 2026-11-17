@@ -782,8 +782,8 @@ async def early_leave_loop(bot):
     await asyncio.sleep(20)
     while True:
         try:
-            gid = await db.get_setting("late_group_id")
-            if gid:
+            groups = await db.list_late_groups()
+            if groups:
                 now = dt.datetime.now(TZ)
                 day = now.strftime("%Y-%m-%d")
                 now_min = now.hour * 60 + now.minute
@@ -794,57 +794,58 @@ async def early_leave_loop(bot):
                     end_min = we.hour * 60 + we.minute
                     if not (end_min + 2 <= now_min <= end_min + 40):
                         continue
-                    if not await late_group_allows(emp):
+                    targets = [g for g in groups if db.late_group_covers(g, emp)]
+                    if not targets:
                         continue
                     text = await early_leave_text(emp, day)
                     if not text or not await db.mark_early_alert(emp["id"], day):
                         continue
-                    try:
-                        await send_group_html(bot, gid, text)
-                    except Exception as e:
+                    if not await _send_to_groups(bot, targets, text, log):
                         await db.unmark_early_alert(emp["id"], day)
-                        log.warning("Erta ketganlik xabari yuborilmadi: %s", e)
         except Exception as e:
             log.warning("Erta ketish tekshiruvida xato: %s", e)
         await asyncio.sleep(60)
 
 
-async def late_group_allows(emp):
-    """Kech qolganlar guruhi uchun tanlangan filiallar. Bo'sh = hamma filiallar; 0 = filiali yo'qlar."""
-    raw = (await db.get_setting("late_group_branches") or "").strip()
-    if not raw:
-        return True
-    allowed = {int(x) for x in raw.split(",") if x.strip().lstrip("-").isdigit()}
-    return (emp.get("branch_id") or 0) in allowed
+async def _send_to_groups(bot, groups, text, log):
+    """Har bir guruhga yuboradi. Kamida bittasiga yetsa — True."""
+    ok = False
+    for g in groups:
+        try:
+            await send_group_html(bot, g["chat_id"], text)
+            ok = True
+        except Exception as e:
+            log.warning("Guruhga yuborilmadi (%s): %s", g["title"], e)
+    return ok
+
+
+async def late_groups_for(emp):
+    """Xodim haqidagi xabar boradigan guruhlar (filiallari bo'yicha)."""
+    return [g for g in await db.list_late_groups() if db.late_group_covers(g, emp)]
 
 
 async def maybe_send_late_alert(bot, emp, etype, ts):
-    """Kirish qayd etilganda: xodim kech qolgan bo'lsa, sozlangan guruhga bir marta xabar yuboradi."""
+    """Kirish qayd etilganda: xodim kech qolgan bo'lsa, uning filialiga mos guruh(lar)ga bir marta xabar yuboradi."""
+    import logging
+    log = logging.getLogger("late_alert")
     try:
         if etype != "in":
-            return
-        gid = await db.get_setting("late_group_id")
-        if not gid:
             return
         day = ts.strftime("%Y-%m-%d")
         if day != dt.datetime.now(TZ).strftime("%Y-%m-%d"):
             return          # eski (tarixdan o'qilgan) qaydlar uchun yuborilmaydi
-        if not await late_group_allows(emp):
-            return          # bu filial guruhga yuborilmaydi
+        targets = await late_groups_for(emp)
+        if not targets:
+            return          # bu filial hech qaysi guruhga yuborilmaydi
         text = await late_alert_text(emp, day)
         if not text:
             return
         if not await db.mark_late_alert(emp["id"], day):
             return          # bugun allaqachon yuborilgan
-        try:
-            await send_group_html(bot, gid, text)
-        except Exception as e:
+        if not await _send_to_groups(bot, targets, text, log):
             await db.unmark_late_alert(emp["id"], day)
-            import logging
-            logging.getLogger("late_alert").warning("Kechikish guruhiga yuborilmadi: %s", e)
     except Exception as e:
-        import logging
-        logging.getLogger("late_alert").warning("Kechikish xabari xatosi: %s", e)
+        log.warning("Kechikish xabari xatosi: %s", e)
 
 
 
