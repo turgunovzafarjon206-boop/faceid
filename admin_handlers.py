@@ -364,7 +364,7 @@ async def show_emp(cb: CallbackQuery):
         f"📞 {emp['phone']}\n"
         f"🕐 Ish grafigi: {db.schedule_label(emp)}\n🏢 Bo'lim: {dep}\n🏬 Filial: {br}\n"
         f"👔 Rol: {db.ROLE_NAMES.get(await db.get_role(emp['id']), 'yo‘q')}\n"
-        f"⏰ Kechikish: {'hisoblanadi' if emp['count_late'] else 'hisoblanmaydi'}\n"
+        f"⏰ Kechikish: {'hisoblanadi (O‘quv bo‘limi — doim)' if emp.get('oquv') else ('hisoblanadi' if emp['count_late'] else 'hisoblanmaydi')}\n"
         f"📲 Telegram: {bound}",
         reply_markup=kb.employee_manage_kb(emp))
     await cb.answer()
@@ -374,6 +374,9 @@ async def show_emp(cb: CallbackQuery):
 async def toggle_late(cb: CallbackQuery):
     emp_id = int(cb.data.split(":")[1])
     emp = await db.get_employee_by_id(emp_id)
+    if emp.get("oquv"):
+        return await cb.answer("O'quv bo'limi ustozlariga kechikish va jarima doim hisoblanadi "
+                               "(ish vaqti yoki dars jadvali bo'yicha).", show_alert=True)
     new = 0 if emp["count_late"] else 1
     await db.update_employee(emp_id, count_late=new)
     emp = await db.get_employee_by_id(emp_id)
@@ -3311,3 +3314,144 @@ async def pos_bulk_apply(msg: Message, state: FSMContext):
     text = "\n".join(lines)
     for i in range(0, len(text), 3900):
         await msg.answer(text[i:i + 3900], reply_markup=kb.admin_menu() if i + 3900 >= len(text) else None)
+
+
+# ==================== 🗓 Lavozim ish grafigi (hafta kunlari bo'yicha) ====================
+class PosSched(StatesGroup):
+    wait = State()
+
+
+_WD_FULL = ["dushanba", "seshanba", "chorshanba", "payshanba", "juma", "shanba", "yakshanba"]
+_TIME_RANGE_RE = _re.compile(r"(\d{1,2})[:.](\d{2})\s*[-–—]\s*(\d{1,2})[:.](\d{2})")
+
+
+def _wd_from_token(tok):
+    t = db.search_key(tok)
+    if len(t) < 2:
+        return None
+    keys = [db.search_key(w) for w in _WD_FULL]
+    hits = [i for i, k in enumerate(keys) if k.startswith(t) or (len(t) >= 4 and t.startswith(k))]
+    return hits[0] if len(hits) == 1 else None
+
+
+def parse_week_schedule(text):
+    """Har qator: 'Dushanba 09:00-18:00', 'Dushanba - Juma 09:00-18:00', 'Du, Se 9:00-18:00',
+    'Yakshanba -' / 'Yakshanba dam olish'. Qaytaradi: ({kun: (start, end)|None}, [tushunilmagan qatorlar])."""
+    sched, bad = {}, []
+    for raw in str(text).splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = _TIME_RANGE_RE.search(line)
+        val = None
+        if m:
+            h1, m1, h2, m2 = map(int, m.groups())
+            if not (h1 < 24 and m1 < 60 and h2 < 24 and m2 < 60):
+                bad.append(line); continue
+            val = (f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}")
+            rest = line[:m.start()] + " " + line[m.end():]
+        else:
+            rest = line
+        words = list(_re.finditer(r"[^\W\d_][\w'ʻʼ‘’`]*", rest))
+        days = [(w, _wd_from_token(w.group(0))) for w in words]
+        day_items = [(w, d) for w, d in days if d is not None]
+        others = [db.search_key(w.group(0)) for w, d in days if d is None]
+        if not day_items:
+            bad.append(line); continue
+        if val is None and others and not any(o in ("dam", "olish", "yok", "yo", "k", "off") for o in others):
+            bad.append(line); continue
+        if len(day_items) == 2 and _re.search(r"[-–—]", rest[day_items[0][0].end():day_items[1][0].start()]):
+            a, b = day_items[0][1], day_items[1][1]
+            sel = list(range(a, b + 1)) if a <= b else list(range(a, 7)) + list(range(0, b + 1))
+        else:
+            sel = [d for _, d in day_items]
+        for d in sel:
+            sched[d] = val
+    return sched, bad
+
+
+@router.callback_query(F.data == "a:possched")
+async def possched_list(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer()
+    items = await db.positions_overview()
+    if not items:
+        await cb.message.answer("💼 Hali hech bir xodimga lavozim yozilmagan.\n"
+                                "Avval: 👥 Ma'lumotlar → 💼 Lavozimlarni yozish (matn).")
+        return await cb.answer()
+    await state.update_data(ps_items=[i[0] for i in items])
+    lines = ["🗓 <b>Lavozim ish grafigi</b> (hafta kunlari bo'yicha)",
+             "Lavozimni tanlang — shu lavozimdagi hamma xodimlarga qo'llanadi.\n"]
+    rows = []
+    for n, (lbl, cnt, ws) in enumerate(items):
+        lines.append(f"{'🗓' if ws else '▫️'} <b>{lbl}</b> ({cnt} kishi): "
+                     + (db.week_label(ws) if ws else "o'z grafiklari"))
+        rows.append([InlineKeyboardButton(text=f"{'🗓' if ws else '▫️'} {lbl} ({cnt})"[:60],
+                                          callback_data=f"ps:{n}")])
+    await cb.message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cb.answer()
+
+
+@router.callback_query(F.data.regexp(r"^ps:\d+$"))
+async def possched_pick(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer()
+    items = (await state.get_data()).get("ps_items") or []
+    n = int(cb.data.split(":")[1])
+    if n >= len(items):
+        return await cb.answer("Ro'yxatni qayta oching", show_alert=True)
+    pos = items[n]
+    ws = await db.get_position_schedule(pos)
+    await state.set_state(PosSched.wait)
+    await state.update_data(ps_pos=pos)
+    cur = db.week_label(ws) if ws else "yo'q — har kim o'z grafigi bo'yicha"
+    kbd = [[InlineKeyboardButton(text="🗑 Jadvalni o'chirish", callback_data="ps:del")]] if ws else []
+    await cb.message.answer(
+        f"💼 <b>{pos}</b>\nHozirgi grafik: {cur}\n\n"
+        "✍️ Hafta kunlari grafigini <b>bitta xabarda</b> yuboring, har kun — alohida qator:\n"
+        "<code>Dushanba 09:00-18:00\nSeshanba 09:00-18:00\nChorshanba 09:00-18:00\n"
+        "Payshanba 09:00-18:00\nJuma 09:00-18:00\nShanba 09:00-14:00\nYakshanba -</code>\n\n"
+        "• Qisqasi ham bo'ladi: <code>Dushanba-Juma 09:00-18:00</code>\n"
+        "• Dam olish kuni: <code>Yakshanba -</code> yoki <code>Yakshanba dam olish</code>\n"
+        "• Yozilmagan kunlarda xodimning o'z grafigi ishlaydi.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kbd) if kbd else None)
+    await cb.answer()
+
+
+@router.callback_query(F.data == "ps:del")
+async def possched_delete(cb: CallbackQuery, state: FSMContext):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer()
+    pos = (await state.get_data()).get("ps_pos")
+    if not pos:
+        return await cb.answer("Qaytadan tanlang", show_alert=True)
+    await db.set_position_schedule(pos, {})
+    await state.clear()
+    await cb.answer("O'chirildi")
+    await cb.message.answer(f"🗑 «{pos}» lavozimining hafta grafigi o'chirildi — "
+                            "endi har kim o'z grafigi bo'yicha.", reply_markup=kb.admin_menu())
+
+
+@router.message(PosSched.wait, F.text)
+async def possched_save(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    pos = (await state.get_data()).get("ps_pos")
+    sched, bad = parse_week_schedule(msg.text)
+    if not sched:
+        await msg.answer("❌ Tushunilmadi. Masalan:\n<code>Dushanba-Juma 09:00-18:00\n"
+                         "Shanba 09:00-14:00\nYakshanba -</code>")
+        return
+    await db.set_position_schedule(pos, sched)
+    await state.clear()
+    lines = [f"✅ <b>{pos}</b> — hafta grafigi saqlandi:"]
+    for i, name in enumerate(db.WEEKDAY_NAMES):
+        v = sched.get(i, "own")
+        txt = "o'z grafigi" if v == "own" else ("dam olish" if v is None else f"{v[0]}-{v[1]}")
+        lines.append(f"• {name}: {txt}")
+    cnt = sum(1 for e in await db.list_employees()
+              if db.position_label(e) and db.search_key(db.position_label(e)) == db.search_key(pos))
+    lines.append(f"\n👥 Shu lavozimdagi {cnt} ta xodimga qo'llanadi (kechikish, erta ketish, jarima).")
+    if bad:
+        lines.append("\n⚠️ Tushunilmagan qatorlar (saqlanmadi):\n" + "\n".join(bad))
+    await msg.answer("\n".join(lines), reply_markup=kb.admin_menu())

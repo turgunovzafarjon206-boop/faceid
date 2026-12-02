@@ -242,9 +242,50 @@ def has_schedule(emp):
 
 
 def schedule_label(emp):
-    if not has_schedule(emp):
-        return "yo'q (grafiksiz)"
-    return f"{emp['work_start']}-{emp['work_end']}"
+    own = f"{emp['work_start']}-{emp['work_end']}" if has_schedule(emp) else "yo'q (grafiksiz)"
+    ws = emp.get("week_sched")
+    if ws:
+        return f"lavozim bo'yicha — {week_label(ws, own)}"
+    return own
+
+
+# ---------------- Hafta kunlari bo'yicha grafik (lavozimga) ----------------
+WEEKDAY_NAMES = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Shanba", "Yakshanba"]
+WEEKDAY_SHORT = ["Du", "Se", "Chor", "Pay", "Ju", "Sha", "Ya"]
+
+
+def week_label(ws, own=None):
+    """{0:('09:00','18:00'), 5:('09:00','14:00'), 6:None} -> 'Du–Ju 09:00-18:00, Sha 09:00-14:00, Ya dam olish'"""
+    def val(i):
+        if i not in ws:
+            return f"o'z grafigi ({own})" if own else "o'z grafigi"
+        return "dam olish" if ws[i] is None else f"{ws[i][0]}-{ws[i][1]}"
+    parts, i = [], 0
+    while i < 7:
+        j = i
+        while j + 1 < 7 and val(j + 1) == val(i):
+            j += 1
+        days = WEEKDAY_SHORT[i] if i == j else f"{WEEKDAY_SHORT[i]}–{WEEKDAY_SHORT[j]}"
+        parts.append(f"{days} {val(i)}")
+        i = j + 1
+    return ", ".join(parts)
+
+
+def emp_on_day(emp, day):
+    """Shu kun uchun xodimning ish vaqti: lavozimning hafta kunlari grafigi bo'lsa — o'sha kunniki
+    (dam olish kuni — grafiksiz), aks holda xodimning o'z grafigi."""
+    ws = emp.get("week_sched") if emp else None
+    if not ws or not day:
+        return emp
+    wd = dt.date.fromisoformat(str(day)[:10]).weekday()
+    if wd not in ws:
+        return emp
+    e = dict(emp)
+    if ws[wd] is None:
+        e["work_start"], e["work_end"] = "-", "-"
+    else:
+        e["work_start"], e["work_end"] = ws[wd]
+    return e
 
 
 def full_name(emp):
@@ -262,7 +303,82 @@ async def _row_to_emp(row):
             "count_late", "active", "created_at", "department_id", "branch_id", "position"]
     d = dict(zip(keys, row))
     d.setdefault("position", None)
+    await _refresh_rule_cache()
+    # O'quv bo'limi ustozlari: kechikish va jarima DOIM hisoblanadi
+    # (ish vaqti yoki dars jadvali bo'lsa; «hisoblanmasin» deyilgan bo'lsa ham)
+    d["count_late_raw"] = d.get("count_late")
+    d["oquv"] = d.get("department_id") in _RULES["oquv"]
+    if d["oquv"]:
+        d["count_late"] = 1
+    # Lavozimning hafta kunlari grafigi
+    d["week_sched"] = _RULES["pos"].get(search_key(d["position"])) if d.get("position") else None
     return d
+
+
+_RULES = {"t": 0.0, "oquv": set(), "pos": {}}
+
+
+def invalidate_rule_cache():
+    _RULES["t"] = 0.0
+
+
+async def _refresh_rule_cache():
+    import time
+    if time.time() - _RULES["t"] < 30:
+        return
+    oquv, pos = set(), {}
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT id, name FROM departments")
+            for i, name in await cur.fetchall():
+                n = str(name).lower().replace("'", "").replace("`", "").replace("ʻ", "")
+                if "quv" in n:
+                    oquv.add(i)
+            await db.execute("""CREATE TABLE IF NOT EXISTS position_schedules (
+                pos_key TEXT NOT NULL, pos_label TEXT, weekday INTEGER NOT NULL,
+                start TEXT, end TEXT, PRIMARY KEY(pos_key, weekday))""")
+            cur = await db.execute("SELECT pos_key, weekday, start, end FROM position_schedules")
+            for k, wd, st, en in await cur.fetchall():
+                pos.setdefault(k, {})[int(wd)] = (st, en) if st and en else None
+    except Exception:
+        return
+    _RULES.update(t=time.time(), oquv=oquv, pos=pos)
+
+
+async def get_position_schedule(position):
+    await _refresh_rule_cache()
+    return _RULES["pos"].get(search_key(position))
+
+
+async def set_position_schedule(position, sched):
+    """sched: {weekday: (start, end) | None(dam olish)}; bo'sh dict — jadvalni o'chiradi."""
+    key = search_key(position)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""CREATE TABLE IF NOT EXISTS position_schedules (
+            pos_key TEXT NOT NULL, pos_label TEXT, weekday INTEGER NOT NULL,
+            start TEXT, end TEXT, PRIMARY KEY(pos_key, weekday))""")
+        await db.execute("DELETE FROM position_schedules WHERE pos_key=?", (key,))
+        for wd, v in sched.items():
+            await db.execute("INSERT INTO position_schedules VALUES(?,?,?,?,?)",
+                             (key, position, int(wd), v[0] if v else None, v[1] if v else None))
+        await db.commit()
+    invalidate_rule_cache()
+
+
+async def positions_overview():
+    """[(lavozim, xodimlar_soni, grafik|None)] — faol xodimlardagi lavozimlar."""
+    await _refresh_rule_cache()
+    seen = {}
+    for e in await list_employees():
+        p = position_label(e)
+        if not p:
+            continue
+        k = search_key(p)
+        if k not in seen:
+            seen[k] = [p, 0]
+        seen[k][1] += 1
+    return sorted(((lbl, n, _RULES["pos"].get(k)) for k, (lbl, n) in seen.items()),
+                  key=lambda x: x[0].lower())
 
 
 async def get_employee_by_phone(phone):
@@ -458,6 +574,7 @@ async def count_employees():
 
 # ---------------- Bo'limlar (departments) ----------------
 async def add_department(name):
+    invalidate_rule_cache()
     async with aiosqlite.connect(DB_PATH) as db:
         try:
             cur = await db.execute("INSERT INTO departments(name) VALUES(?)", (name.strip(),))
@@ -486,6 +603,7 @@ async def get_department(dep_id):
 
 
 async def delete_department(dep_id):
+    invalidate_rule_cache()
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE employees SET department_id=NULL WHERE department_id=?", (dep_id,))
         await db.execute("DELETE FROM departments WHERE id=?", (dep_id,))

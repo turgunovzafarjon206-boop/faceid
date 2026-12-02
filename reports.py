@@ -243,6 +243,7 @@ def compute_day(emp, events):
     """
     if not events:
         return None
+    emp = db.emp_on_day(emp, str(events[0][1])[:10])   # lavozimning hafta kuni grafigi
     times = [(t, _to_naive(dt.datetime.fromisoformat(ts))) for t, ts in events]
     ins = [d for t, d in times if t == "in"]
     outs = [d for t, d in times if t == "out"]
@@ -286,6 +287,7 @@ def compute_day(emp, events):
 
 
 async def daily_text(emp, day: str, for_admin=False) -> str:
+    emp = db.emp_on_day(emp, day)
     events = await db.events_for_day(emp["id"], day)
     r = compute_day(emp, events)
     head = f"👤 {db.full_name(emp)}\n📅 Sana: {uz_date(day)}\n"
@@ -365,7 +367,7 @@ async def period_text(emp, day_from: str, day_to: str, title: str, for_admin=Fal
     )
     if over_total > 0 and show_over:
         summary += f"✅ Ortiqcha ishlangan: {fmt_duration(over_total)}\n"
-    if emp["count_late"] and (late_total or db.has_schedule(emp)):
+    if emp["count_late"] and (late_total or db.has_schedule(emp) or emp.get("week_sched")):
         summary += (f"⏰ Kech qolish vaqti: {fmt_duration(late_total)}\n"
                     f"🔴 Kech qolgan kun: {late_days} kun\n")
         show = await show_fine_for(emp, for_admin)
@@ -547,6 +549,7 @@ def safe_format(template, **kwargs):
 async def notify_text(emp, etype, ts):
     """Xodimga yuboriladigan kirish/chiqish xabari (admin tahrirlagan shablon bilan)."""
     day = ts.strftime("%Y-%m-%d")
+    emp = db.emp_on_day(emp, day)
     events = await db.events_for_day(emp["id"], day)
     r = compute_day(emp, events) or {}
     # Dars jadvali (ustozlar)
@@ -676,6 +679,7 @@ async def day_fine(emp, day):
 async def late_alert_text(emp, day):
     """Belgilangan ish vaqtidan kech qolgan bo'lsa — guruh uchun matn, aks holda None.
     Dars jadvali bo'yicha kechikish (ustozlar) bu yerda hisobga olinmaydi."""
+    emp = db.emp_on_day(emp, day)
     if not emp.get("count_late") or not db.has_schedule(emp):
         return None
     events = await db.events_for_day(emp["id"], day)
@@ -701,6 +705,7 @@ GROUP_TPL_KEYS = ["name", "position", "department", "branch", "date", "start", "
 
 async def _alert_values(emp, day):
     import html
+    emp = db.emp_on_day(emp, day)
     dep = br = ""
     if emp.get("department_id"):
         d = await db.get_department(emp["department_id"])
@@ -742,6 +747,7 @@ async def send_group_html(bot, chat_id, text):
 async def early_leave_text(emp, day):
     """Ish grafigi tugashidan oldin ketib, qaytib kelmagan bo'lsa — guruh uchun matn, aks holda None.
     Tushlikka chiqib qaytib kelganlar hisoblanmaydi (kunning oxirgi qaydi 'chiqish' bo'lishi kerak)."""
+    emp = db.emp_on_day(emp, day)
     if not emp.get("count_late") or not db.has_schedule(emp):
         return None
     ws, we = _parse_hm(emp["work_start"]), _parse_hm(emp["work_end"])
@@ -788,6 +794,7 @@ async def early_leave_loop(bot):
                 day = now.strftime("%Y-%m-%d")
                 now_min = now.hour * 60 + now.minute
                 for emp in await db.list_employees():
+                    emp = db.emp_on_day(emp, day)
                     if not db.has_schedule(emp):
                         continue
                     we = _parse_hm(emp["work_end"])
@@ -867,22 +874,25 @@ async def discipline_lists(emps, day_from, day_to):
     now = dt.datetime.now(TZ)
     today, now_min = now.strftime("%Y-%m-%d"), now.hour * 60 + now.minute
     late, early = {}, {}
-    for emp in emps:
-        if not emp.get("count_late") or not db.has_schedule(emp):
+    for base in emps:
+        if not base.get("count_late") or not (db.has_schedule(base) or base.get("week_sched")):
             continue
-        rows = await db.events_between(emp["id"], day_from, day_to)
+        rows = await db.events_between(base["id"], day_from, day_to)
         if not rows:
             continue
         by_day = {}
         for day, etype, ts in rows:
             by_day.setdefault(day, []).append((etype, ts))
-        exempt_map = await db.exempt_map_for(emp["id"])
-        ctx = await db.lesson_context(emp)
-        ws, we = _parse_hm(emp["work_start"]), _parse_hm(emp["work_end"])
-        end_min = we.hour * 60 + we.minute
-        night = end_min <= ws.hour * 60 + ws.minute
+        exempt_map = await db.exempt_map_for(base["id"])
+        ctx = await db.lesson_context(base)
         for day in sorted(by_day):
             evs = by_day[day]
+            emp = db.emp_on_day(base, day)
+            if not db.has_schedule(emp):
+                continue
+            ws, we = _parse_hm(emp["work_start"]), _parse_hm(emp["work_end"])
+            end_min = we.hour * 60 + we.minute
+            night = end_min <= ws.hour * 60 + ws.minute
             r = compute_day(emp, evs)
             if not r:
                 continue
@@ -892,7 +902,7 @@ async def discipline_lists(emps, day_from, day_to):
             ex = exempt_map.get(day, "none")
             _apply_exemption(emp, day, r, exempt_map)
             if r.get("kechikish_min", 0) > 0 and r.get("kirish"):
-                late.setdefault(emp["id"], (emp, []))[1].append(
+                late.setdefault(base["id"], (base, []))[1].append(
                     (day, emp["work_start"], r["kirish"].strftime("%H:%M"), r["kechikish_min"]))
             # Erta ketish: kunning oxirgi qaydi 'chiqish' va u ish tugashidan oldin
             if night or ex is None:
@@ -906,7 +916,7 @@ async def discipline_lists(emps, day_from, day_to):
                 continue
             diff = end_min - (last_ts.hour * 60 + last_ts.minute)
             if diff > 0:
-                early.setdefault(emp["id"], (emp, []))[1].append(
+                early.setdefault(base["id"], (base, []))[1].append(
                     (day, emp["work_end"], last_ts.strftime("%H:%M"), diff))
     return late, early
 

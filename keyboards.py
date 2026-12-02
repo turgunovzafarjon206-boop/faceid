@@ -215,6 +215,7 @@ def admin_data_kb():
         [InlineKeyboardButton(text="🔎 Xodim qidirish", callback_data="a:empsearch")],
         [InlineKeyboardButton(text="👥 Xodimlar ro'yxati", callback_data="a:listemp")],
         [InlineKeyboardButton(text="💼 Lavozimlarni yozish (matn)", callback_data="pos:bulk")],
+        [InlineKeyboardButton(text="🗓 Lavozim ish grafigi (hafta kunlari)", callback_data="a:possched")],
         [InlineKeyboardButton(text="🕐 Grafiksiz qilish («-» kiritilganlar)", callback_data="a:nosched")],
         [InlineKeyboardButton(text="🗂 Xodim ma'lumoti", callback_data="a:empdata")],
         [InlineKeyboardButton(text="⬇️ Xodimlar ma'lumoti (Excel)", callback_data="a:empexcel")],
