@@ -82,6 +82,26 @@ async def refresh_menus(bot, note="🔄 Bot yangilandi — menyu yangilandi, yan
     return ok, fail
 
 
+async def oquv_nosched_once(bot):
+    """Bir martalik: O'quv bo'limidagilarni grafiksiz qiladi va adminlarga xabar beradi."""
+    try:
+        names = await db.oquv_make_unscheduled_once()
+        if names is None:
+            return
+        log.info("O'quv bo'limi grafiksiz qilindi: %s ta xodim", len(names))
+        text = (f"🕐 O'quv bo'limidagi {len(names)} ta xodim grafiksiz qilindi "
+                "(kechikish endi dars jadvali bo'yicha hisoblanadi):\n"
+                + "\n".join(f"• {n}" for n in names[:80])) if names else \
+            "🕐 O'quv bo'limida grafigi yozilgan xodim topilmadi — o'zgarish kerak bo'lmadi."
+        for aid in admin_handlers.all_admin_ids():
+            try:
+                await bot.send_message(aid, text[:4000])
+            except Exception:
+                pass
+    except Exception as e:
+        log.warning("O'quv bo'limini grafiksiz qilishda xato: %s", e)
+
+
 async def auto_refresh_menus(bot):
     """Deploy'dan keyin menyu tugmalari o'zgargan bo'lsa — hammaga avtomatik yangilaydi."""
     try:
@@ -147,6 +167,7 @@ async def main():
     asyncio.create_task(daily_report_loop(bot))
     import reports as _reports
     asyncio.create_task(_reports.early_leave_loop(bot))
+    asyncio.create_task(oquv_nosched_once(bot))
     asyncio.create_task(auto_refresh_menus(bot))
 
     # Admin: /yangilash — menyuni hammaga qo'lda yangilash

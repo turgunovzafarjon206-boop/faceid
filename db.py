@@ -2113,3 +2113,20 @@ async def delete_late_group(gid):
 def late_group_covers(group, emp):
     """Xodim shu guruhga tegishlimi (guruh filiallari bo'yicha)."""
     return not group["branch_ids"] or (emp.get("branch_id") or 0) in group["branch_ids"]
+
+
+
+async def oquv_make_unscheduled_once():
+    """BIR MARTALIK: O'quv bo'limidagi barcha faol xodimlarni grafiksiz ('-') qiladi.
+    Ilgari «-» kiritilganda grafik avtomatik yozilib qolgani uchun. Qayta ishga tushganda takrorlanmaydi.
+    Qaytaradi: o'zgartirilgan xodimlar ismlari ro'yxati yoki None (avval bajarilgan bo'lsa)."""
+    flag = "migr_oquv_nosched_v1"
+    if await get_setting(flag):
+        return None
+    names = []
+    for e in await oquv_employees():
+        if has_schedule({"work_start": e.get("work_start")}):
+            await update_employee(e["id"], work_start="-", work_end="-")
+            names.append(f"{full_name(e)} ({e['work_start']}-{e['work_end']})")
+    await set_setting(flag, now_local().isoformat())
+    return names
