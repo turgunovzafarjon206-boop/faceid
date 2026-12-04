@@ -406,6 +406,11 @@ async def emp_report(cb: CallbackQuery):
 @router.callback_query(F.data.startswith("edit:"))
 async def edit_field(cb: CallbackQuery, state: FSMContext):
     _, field, emp_id = cb.data.split(":")
+    if field == "schedule":
+        _e = await db.get_employee_by_id(int(emp_id))
+        if _e and _e.get("oquv"):
+            return await cb.answer("O'quv bo'limida ish grafigi yo'q — kechikish va jarima faqat "
+                                   "dars jadvali bo'yicha hisoblanadi.", show_alert=True)
     await state.set_state(EditEmp.value)
     await state.update_data(field=field, emp_id=int(emp_id))
     prompts = {

@@ -57,13 +57,19 @@ def fmt_sum(x):
     return f"{int(x):,}".replace(",", " ")
 
 
-def fine_rate(streak):
-    """Ketma-ket kech qolish tartibiga qarab 1 daqiqa jarimasi (so'm)."""
-    if streak <= 3:
+def fine_rate(count):
+    """Oy davomida nechanchi marta kech qolganiga qarab 1 daqiqa jarimasi (so'm):
+    1-2-3-marta → 1000, 4-5-6-marta → 3000, 7-martadan → 5000."""
+    if count <= 3:
         return 1000
-    if streak <= 6:
+    if count <= 6:
         return 3000
     return 5000
+
+
+class _Series(list):
+    """Kunlar ro'yxati + davr boshlanishidan oldin shu oyda necha marta kech qolgani (prior)."""
+    prior = None
 
 
 async def _apply_schedule(emp, day, r, ctx):
@@ -132,13 +138,16 @@ def _apply_exemption(emp, day, r, exempt_map):
 async def _late_series(emp, day_from, day_to, for_bot=False):
     """Kunlar bo'yicha (day, r, late) ketma-ketligi (tartibda).
     for_bot=True — botdagi matnlar uchun: dars jadvali bo'yicha kechikish hisobga olinmaydi."""
-    rows = await db.events_between(emp["id"], day_from, day_to)
+    # Oy boshidan olamiz: jarima oy davomidagi kech qolishlar soniga bog'liq
+    month_start = day_from[:8] + "01"
+    rows = await db.events_between(emp["id"], month_start, day_to)
     by_day = {}
     for day, etype, ts in rows:
         by_day.setdefault(day, []).append((etype, ts))
     exempt_map = await db.exempt_map_for(emp["id"])
     sched_name = await db.lesson_context(emp)
-    series = []
+    series = _Series()
+    series.prior = {}
     for day in sorted(by_day):
         r = compute_day(emp, by_day[day])
         if not r:
@@ -148,26 +157,34 @@ async def _late_series(emp, day_from, day_to, for_bot=False):
         if for_bot:
             _hide_lesson_late(r)
         late = r["kechikish_min"] if emp["count_late"] else 0
+        if day < day_from:          # davrdan oldingi kunlar faqat sanash uchun
+            if late > 0:
+                series.prior[day[:7]] = series.prior.get(day[:7], 0) + 1
+            continue
         series.append((day, r, late))
     return series
 
 
 def _apply_fines(series):
-    """Ketma-ket kech qolishga qarab jarima. O'z vaqtida kelgan kun ketma-ketlikni nolga tushiradi.
-    1-2-3 → 1000/daq, 4-5-6 → 3000/daq, 7+ → 5000/daq. Qaytaradi: {day:(fine,streak,rate)}, total."""
-    streak = 0
+    """Jarima OY DAVOMIDAGI kech qolishlar soniga qarab (orada vaqtida kelsa ham nolga tushmaydi;
+    har oy boshida qaytadan sanaladi): 1-2-3-marta → 1000/daq, 4-5-6-marta → 3000/daq, 7+ → 5000/daq.
+    Qaytaradi: {day: (fine, nechanchi_marta, rate)}, total."""
+    prior = dict(getattr(series, "prior", None) or {})
+    counts = {}
     total = 0
     info = {}
     for day, r, late in series:
+        ym = day[:7]
+        if ym not in counts:
+            counts[ym] = prior.get(ym, 0)
         if late > 0:
-            streak += 1
-            rate = fine_rate(streak)
+            counts[ym] += 1
+            n = counts[ym]
+            rate = fine_rate(n)
             fine = late * rate
         else:
-            streak = 0
-            rate = 0
-            fine = 0
-        info[day] = (fine, streak, rate)
+            n, rate, fine = counts[ym], 0, 0
+        info[day] = (fine, n, rate)
         total += fine
     return info, total
 
@@ -319,7 +336,7 @@ async def daily_text(emp, day: str, for_admin=False) -> str:
     if r.get("ortiqcha_min", 0) > 0 and await show_over_for(emp, for_admin):
         txt += f"\n✅ Ortiqcha ishlangan: {fmt_duration(r['ortiqcha_min'])}"
 
-    # Jarima (oy boshidan shu kungacha ketma-ketlik bo'yicha)
+    # Jarima (oy boshidan shu kungacha necha marta kech qolgani bo'yicha)
     if emp["count_late"] and r["kechikish_min"] > 0:
         show = await show_fine_for(emp, for_admin)
         if show:
@@ -665,7 +682,7 @@ async def build_employees_excel():
 
 
 async def day_fine(emp, day):
-    """Xodimning shu kungi jarimasi (so'm). Oy boshidan shu kungacha ketma-ketlik hisobga olinadi."""
+    """Xodimning shu kungi jarimasi (so'm). Oy boshidan shu kungacha necha marta kech qolgani hisobga olinadi."""
     if not emp.get("count_late"):
         return 0
     first, _ = _month_bounds(day)

@@ -242,6 +242,8 @@ def has_schedule(emp):
 
 
 def schedule_label(emp):
+    if emp.get("oquv"):
+        return "yo'q — O'quv bo'limi (kechikish dars jadvali bo'yicha)"
     own = f"{emp['work_start']}-{emp['work_end']}" if has_schedule(emp) else "yo'q (grafiksiz)"
     ws = emp.get("week_sched")
     if ws:
@@ -308,10 +310,13 @@ async def _row_to_emp(row):
     # (ish vaqti yoki dars jadvali bo'lsa; «hisoblanmasin» deyilgan bo'lsa ham)
     d["count_late_raw"] = d.get("count_late")
     d["oquv"] = d.get("department_id") in _RULES["oquv"]
-    if d["oquv"]:
-        d["count_late"] = 1
     # Lavozimning hafta kunlari grafigi
     d["week_sched"] = _RULES["pos"].get(search_key(d["position"])) if d.get("position") else None
+    if d["oquv"]:
+        d["count_late"] = 1
+        # O'quv bo'limida ish grafigi YO'Q: kechikish faqat dars jadvali bo'yicha
+        d["work_start"], d["work_end"] = "-", "-"
+        d["week_sched"] = None
     return d
 
 
@@ -2117,16 +2122,25 @@ def late_group_covers(group, emp):
 
 
 async def oquv_make_unscheduled_once():
-    """BIR MARTALIK: O'quv bo'limidagi barcha faol xodimlarni grafiksiz ('-') qiladi.
-    Ilgari «-» kiritilganda grafik avtomatik yozilib qolgani uchun. Qayta ishga tushganda takrorlanmaydi.
+    """BIR MARTALIK: O'quv bo'limidagi barcha xodimlarning saqlangan ish grafigini o'chiradi ('-').
+    (O'quv bo'limida grafik baribir hisobga olinmaydi — bu bazani ham tozalab qo'yadi.)
     Qaytaradi: o'zgartirilgan xodimlar ismlari ro'yxati yoki None (avval bajarilgan bo'lsa)."""
-    flag = "migr_oquv_nosched_v1"
+    flag = "migr_oquv_nosched_v2"
     if await get_setting(flag):
         return None
+    invalidate_rule_cache()
+    await _refresh_rule_cache()
+    ids = list(_RULES["oquv"])
     names = []
-    for e in await oquv_employees():
-        if has_schedule({"work_start": e.get("work_start")}):
-            await update_employee(e["id"], work_start="-", work_end="-")
-            names.append(f"{full_name(e)} ({e['work_start']}-{e['work_end']})")
+    if ids:
+        q = ",".join("?" * len(ids))
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                f"SELECT first_name, last_name, work_start, work_end FROM employees "
+                f"WHERE active=1 AND department_id IN ({q}) AND work_start GLOB '[0-9]*:[0-9][0-9]'", ids)
+            for fn, ln, ws, we in await cur.fetchall():
+                names.append(f"{(str(fn or '') + ' ' + str(ln or '')).strip()} ({ws}-{we})")
+            await db.execute(f"UPDATE employees SET work_start='-', work_end='-' WHERE department_id IN ({q})", ids)
+            await db.commit()
     await set_setting(flag, now_local().isoformat())
     return names

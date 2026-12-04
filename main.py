@@ -89,10 +89,10 @@ async def oquv_nosched_once(bot):
         if names is None:
             return
         log.info("O'quv bo'limi grafiksiz qilindi: %s ta xodim", len(names))
-        text = (f"🕐 O'quv bo'limidagi {len(names)} ta xodim grafiksiz qilindi "
-                "(kechikish endi dars jadvali bo'yicha hisoblanadi):\n"
+        text = (f"🕐 O'quv bo'limidagi {len(names)} ta xodimning ish grafigi olib tashlandi "
+                "(kechikish va jarima endi faqat dars jadvali bo'yicha):\n"
                 + "\n".join(f"• {n}" for n in names[:80])) if names else \
-            "🕐 O'quv bo'limida grafigi yozilgan xodim topilmadi — o'zgarish kerak bo'lmadi."
+            "🕐 O'quv bo'limida ish grafigi yozilgan xodim qolmagan — hammasi grafiksiz."
         for aid in admin_handlers.all_admin_ids():
             try:
                 await bot.send_message(aid, text[:4000])
