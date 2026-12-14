@@ -480,8 +480,31 @@ async def get_employee_by_name(name):
 
 async def bind_telegram(emp_id, tg_id):
     async with aiosqlite.connect(DB_PATH) as db:
+        # Bitta Telegram akkaunt — bitta xodim
+        await db.execute("UPDATE employees SET telegram_id=NULL WHERE telegram_id=?", (tg_id,))
         await db.execute("UPDATE employees SET telegram_id=? WHERE id=?", (tg_id, emp_id))
         await db.commit()
+
+
+async def unbind_telegram(tg_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE employees SET telegram_id=NULL WHERE telegram_id=?", (tg_id,))
+        await db.commit()
+
+
+async def reset_unverified_bindings_once():
+    """BIR MARTALIK: eski ulanishlar raqami tasdiqlanmagan — hammasi uziladi.
+    Qaytaradi: uzilgan telegram_id'lar."""
+    flag = "migr_verified_phone_v1"
+    if await get_setting(flag):
+        return []
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT telegram_id FROM employees WHERE telegram_id IS NOT NULL")
+        ids = [r[0] for r in await cur.fetchall()]
+        await db.execute("UPDATE employees SET telegram_id=NULL")
+        await db.commit()
+    await set_setting(flag, now_local().isoformat())
+    return ids
 
 
 async def list_employees(active_only=True):
@@ -523,6 +546,10 @@ async def update_employee(emp_id, **fields):
     async with aiosqlite.connect(DB_PATH) as db:
         if "position" in fields:
             await _ensure_employee_columns(db)
+        if "phone" in fields:
+            # Raqam o'zgarsa — eski Telegram akkaunt uziladi
+            await db.execute("UPDATE employees SET telegram_id=NULL WHERE id=? AND phone<>?",
+                             (emp_id, normalize_phone(fields["phone"])))
         await db.execute(f"UPDATE employees SET {','.join(sets)} WHERE id=?", vals)
         await db.commit()
 

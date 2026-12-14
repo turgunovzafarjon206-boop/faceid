@@ -118,6 +118,19 @@ async def auto_refresh_menus(bot):
         log.warning("Menyuni avtomatik yangilashda xato: %s", e)
 
 
+async def ask_relogin(bot, ids):
+    """Uzilgan akkauntlardan raqamni tugma orqali qayta tasdiqlashni so'raydi."""
+    import keyboards as kb
+    for chat_id in ids:
+        try:
+            await bot.send_message(
+                chat_id, "🔐 Xavfsizlik yangilandi. Qayta kirish uchun pastdagi tugma orqali "
+                         "telefon raqamingizni yuboring.", reply_markup=kb.contact_kb())
+        except Exception as ex:
+            log.info("Qayta kirish xabari yuborilmadi %s: %s", chat_id, ex)
+        await asyncio.sleep(0.07)
+
+
 async def main():
     await db.init_db()
     import os
@@ -162,7 +175,11 @@ async def main():
     dp.include_router(survey_handlers.router)
     dp.include_router(user_handlers.router)
 
+    # Userbot ishga tushishidan OLDIN tasdiqlanmagan ulanishlarni uzamiz
+    relogin = await db.reset_unverified_bindings_once()
+
     # Fon jarayonlari
+    asyncio.create_task(ask_relogin(bot, relogin))
     asyncio.create_task(faceid_poller(bot))
     asyncio.create_task(daily_report_loop(bot))
     import reports as _reports

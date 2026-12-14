@@ -17,6 +17,7 @@ def user_menu():
             [KeyboardButton(text="📷 FaceID"), KeyboardButton(text="👤 Mening ma'lumotlarim")],
             [KeyboardButton(text="✉️ HR bo'limiga xabar")],
             [KeyboardButton(text="📝 Jarima hisoblamaslik so'rash")],
+            [KeyboardButton(text="🚪 Akkauntdan chiqish")],
         ],
         resize_keyboard=True,
     )
@@ -66,15 +67,9 @@ def user_myinfo_kb():
     ])
 
 
-def user_edit_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📞 Telefon", callback_data="u:edit:phone")],
-    ])
-
-
 def user_data_edit_kb(reqs):
-    """Xodim to'ldiradigan/o'zgartiradigan ma'lumotlar + telefon."""
-    rows = [[InlineKeyboardButton(text="📞 Telefon", callback_data="u:edit:phone")]]
+    """Xodim to'ldiradigan/o'zgartiradigan ma'lumotlar + (telefonni faqat admin o'zgartiradi)."""
+    rows = []
     for r in reqs:
         mark = "✅" if r.get("submitted") else ("🔴" if r["mandatory"] else "🟢")
         rows.append([InlineKeyboardButton(text=f"{mark} {r['title']}",

@@ -2,8 +2,8 @@
 import datetime as dt
 import calendar
 from aiogram import Router, F
-from aiogram.filters import CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.filters import CommandStart, Command
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
@@ -18,7 +18,6 @@ router = Router()
 class UserState(StatesGroup):
     wait_phone = State()
     wait_date = State()
-    edit_value = State()
     hr_wait = State()
     exreq_date = State()
     exreq_reason = State()
@@ -49,20 +48,48 @@ async def start(msg: Message, state: FSMContext):
             reply_markup=kb.user_menu())
         return
     await msg.answer(
-        "Assalomu alaykum! 👋\n\nBotdan foydalanish uchun telefon raqamingizni yuboring "
-        "(tugma orqali yoki qo'lda, masalan: 901234567).",
+        "Assalomu alaykum! 👋\n\nBotdan foydalanish uchun pastdagi tugma orqali "
+        "telefon raqamingizni yuboring.",
         reply_markup=kb.contact_kb())
     await state.set_state(UserState.wait_phone)
 
 
-@router.message(UserState.wait_phone, F.contact)
+@router.message(F.chat.type == "private", F.contact)
 async def got_contact(msg: Message, state: FSMContext):
+    # Faqat o'z raqami: Telegram kontaktdagi user_id yuboruvchiniki bo'lishi shart
+    if msg.contact.user_id != msg.from_user.id:
+        await msg.answer("❌ Faqat o'zingizning raqamingizni pastdagi tugma orqali yuboring.",
+                         reply_markup=kb.contact_kb())
+        return
     await _register(msg, state, msg.contact.phone_number)
 
 
 @router.message(UserState.wait_phone, F.text)
 async def got_phone_text(msg: Message, state: FSMContext):
-    await _register(msg, state, msg.text)
+    await msg.answer("Raqamni qo'lda yozib bo'lmaydi. «📱 Telefon raqamni yuborish» tugmasini bosing.",
+                     reply_markup=kb.contact_kb())
+
+
+# ==================== 🚪 Akkauntdan chiqish ====================
+@router.message(Command("logout"))
+@router.message(F.text == "🚪 Akkauntdan chiqish")
+async def logout_ask(msg: Message, state: FSMContext):
+    await state.clear()
+    if not await _need_emp(msg):
+        return
+    await msg.answer(
+        "Akkauntdan chiqasizmi? Chiqqaningizdan keyin kirish-chiqish xabarlari va rasmlar kelmaydi.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Ha, chiqish", callback_data="u:logout")]]))
+
+
+@router.callback_query(F.data == "u:logout")
+async def logout_do(cb: CallbackQuery, state: FSMContext):
+    await db.unbind_telegram(cb.from_user.id)
+    await state.clear()
+    await cb.message.answer("🚪 Akkauntdan chiqdingiz. Qayta kirish uchun /start bosing.",
+                            reply_markup=ReplyKeyboardRemove())
+    await cb.answer()
 
 
 async def _register(msg, state, phone):
@@ -132,7 +159,9 @@ async def cb_date(cb: CallbackQuery, state: FSMContext):
 
 @router.message(UserState.wait_date, F.text)
 async def got_date(msg: Message, state: FSMContext):
-    emp = await db.get_employee_by_telegram(msg.from_user.id)
+    emp = await _need_emp(msg)
+    if not emp:
+        return await state.clear()
     try:
         d = dt.datetime.strptime(msg.text.strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
     except ValueError:
@@ -179,38 +208,11 @@ async def cb_info_edit(cb: CallbackQuery):
     if emp:
         reqs = await db.requests_for_employee(emp)
         await cb.message.answer(
-            "Nimani o'zgartirmoqchisiz?\n"
-            "(Ma'lumotni bosib, yangi qiymatni yuboring.)",
+            ("Nimani o'zgartirmoqchisiz?\n(Ma'lumotni bosib, yangi qiymatni yuboring.)"
+             if reqs else "Hozircha to'ldiradigan ma'lumot yo'q.")
+            + "\nTelefon raqamni faqat admin o'zgartiradi.",
             reply_markup=kb.user_data_edit_kb(reqs))
     await cb.answer()
-
-
-@router.callback_query(F.data.startswith("u:edit:"))
-async def cb_edit_field(cb: CallbackQuery, state: FSMContext):
-    field = cb.data.split(":")[2]
-    await state.set_state(UserState.edit_value)
-    await state.update_data(field=field)
-    prompt = ("Yangi username:" if field == "name"
-              else "Yangi telefon raqam (901234567):")
-    await cb.message.answer(prompt)
-    await cb.answer()
-
-
-@router.message(UserState.edit_value, F.text)
-async def save_user_edit(msg: Message, state: FSMContext):
-    emp = await db.get_employee_by_telegram(msg.from_user.id)
-    data = await state.get_data()
-    field, val = data["field"], msg.text.strip()
-    try:
-        if field == "name":
-            await db.update_employee(emp["id"], first_name=val, last_name="")
-        elif field == "phone":
-            await db.update_employee(emp["id"], phone=val)
-    except Exception as e:
-        await msg.answer(f"❌ Xatolik: {e}")
-        return
-    await state.clear()
-    await msg.answer("✅ Saqlandi.", reply_markup=kb.user_menu())
 
 
 # ==================== ✉️ HR bo'limiga xabar ====================
@@ -237,6 +239,9 @@ async def hr_start(msg: Message, state: FSMContext):
 async def hr_send(msg: Message, state: FSMContext):
     emp = await db.get_employee_by_telegram(msg.from_user.id)
     await state.clear()
+    if not emp:
+        await msg.answer("Avval /start bosib ro'yxatdan o'ting.")
+        return
     import admin_handlers
     ids = admin_handlers.all_admin_ids()
     who = f"{db.full_name(emp)} ({emp['phone']})"
