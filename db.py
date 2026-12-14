@@ -242,13 +242,41 @@ def has_schedule(emp):
 
 
 def schedule_label(emp):
-    if emp.get("oquv"):
-        return "yo'q — O'quv bo'limi (kechikish dars jadvali bo'yicha)"
-    own = f"{emp['work_start']}-{emp['work_end']}" if has_schedule(emp) else "yo'q (grafiksiz)"
     ws = emp.get("week_sched")
+    if emp.get("oquv"):
+        if ws:
+            return f"O'quv bo'limi — {week_label(ws, missing='dars jadvali')}"
+        return "O'quv bo'limi — dars jadvali bo'yicha"
+    own = f"{emp['work_start']}-{emp['work_end']}" if has_schedule(emp) else "yo'q (grafiksiz)"
     if ws:
-        return f"lavozim bo'yicha — {week_label(ws, own)}"
+        return week_label(ws, missing=own if has_schedule(emp) else "grafiksiz")
     return own
+
+
+def manual_day(emp, day):
+    """Shu kunga ish vaqti qo'lda (hafta grafigida) yozilganmi?"""
+    ws = emp.get("week_sched")
+    return bool(ws) and dt.date.fromisoformat(str(day)[:10]).weekday() in ws
+
+
+async def set_employee_schedule(emp_id, single=None, week=None):
+    """single=(start,end) — har kuni; week={kun: (start,end)|None}; ikkalasi ham yo'q — o'chirish."""
+    emp = await get_employee_by_id(emp_id)
+    start = end = "-"
+    if single:
+        if emp.get("oquv"):
+            week = {i: single for i in range(7)}
+        else:
+            start, end = single
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(_EMP_SCHED_SQL)
+        await db.execute("DELETE FROM employee_schedules WHERE employee_id=?", (emp_id,))
+        for wd, v in (week or {}).items():
+            await db.execute("INSERT INTO employee_schedules VALUES(?,?,?,?)",
+                             (emp_id, wd, v[0] if v else None, v[1] if v else None))
+        await db.execute("UPDATE employees SET work_start=?, work_end=? WHERE id=?", (start, end, emp_id))
+        await db.commit()
+    invalidate_rule_cache()
 
 
 # ---------------- Hafta kunlari bo'yicha grafik (lavozimga) ----------------
@@ -256,10 +284,12 @@ WEEKDAY_NAMES = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Sha
 WEEKDAY_SHORT = ["Du", "Se", "Chor", "Pay", "Ju", "Sha", "Ya"]
 
 
-def week_label(ws, own=None):
+def week_label(ws, own=None, missing=None):
     """{0:('09:00','18:00'), 5:('09:00','14:00'), 6:None} -> 'Du–Ju 09:00-18:00, Sha 09:00-14:00, Ya dam olish'"""
     def val(i):
         if i not in ws:
+            if missing:
+                return missing
             return f"o'z grafigi ({own})" if own else "o'z grafigi"
         return "dam olish" if ws[i] is None else f"{ws[i][0]}-{ws[i][1]}"
     parts, i = [], 0
@@ -311,16 +341,22 @@ async def _row_to_emp(row):
     d["count_late_raw"] = d.get("count_late")
     d["oquv"] = d.get("department_id") in _RULES["oquv"]
     # Lavozimning hafta kunlari grafigi
-    d["week_sched"] = _RULES["pos"].get(search_key(d["position"])) if d.get("position") else None
+    # Xodimning o'z hafta grafigi lavozimnikidan ustun
+    ws = dict(_RULES["pos"].get(search_key(d["position"])) or {}) if d.get("position") else {}
+    ws.update(_RULES["emp"].get(d["id"]) or {})
+    d["week_sched"] = ws or None
     if d["oquv"]:
         d["count_late"] = 1
-        # O'quv bo'limida ish grafigi YO'Q: kechikish faqat dars jadvali bo'yicha
+        # O'quv bo'limi: qo'lda yozilgan kunlar — week_sched, qolganlari — dars jadvali bo'yicha
         d["work_start"], d["work_end"] = "-", "-"
-        d["week_sched"] = None
     return d
 
 
-_RULES = {"t": 0.0, "oquv": set(), "pos": {}}
+_EMP_SCHED_SQL = """CREATE TABLE IF NOT EXISTS employee_schedules (
+    employee_id INTEGER NOT NULL, weekday INTEGER NOT NULL,
+    start TEXT, end TEXT, PRIMARY KEY(employee_id, weekday))"""
+
+_RULES = {"t": 0.0, "oquv": set(), "pos": {}, "emp": {}}
 
 
 def invalidate_rule_cache():
@@ -331,7 +367,7 @@ async def _refresh_rule_cache():
     import time
     if time.time() - _RULES["t"] < 30:
         return
-    oquv, pos = set(), {}
+    oquv, pos, own = set(), {}, {}
     try:
         async with aiosqlite.connect(DB_PATH) as db:
             cur = await db.execute("SELECT id, name FROM departments")
@@ -345,9 +381,13 @@ async def _refresh_rule_cache():
             cur = await db.execute("SELECT pos_key, weekday, start, end FROM position_schedules")
             for k, wd, st, en in await cur.fetchall():
                 pos.setdefault(k, {})[int(wd)] = (st, en) if st and en else None
+            await db.execute(_EMP_SCHED_SQL)
+            cur = await db.execute("SELECT employee_id, weekday, start, end FROM employee_schedules")
+            for eid, wd, st, en in await cur.fetchall():
+                own.setdefault(eid, {})[int(wd)] = (st, en) if st and en else None
     except Exception:
         return
-    _RULES.update(t=time.time(), oquv=oquv, pos=pos)
+    _RULES.update(t=time.time(), oquv=oquv, pos=pos, emp=own)
 
 
 async def get_position_schedule(position):
@@ -1578,7 +1618,8 @@ async def lesson_days_in_range(emp, day_from, day_to):
     ctx = await lesson_context(emp)
     if not ctx.get("is_lesson"):
         return {}
-    out = {d: m for d, m in ctx["manual"].items() if day_from <= d <= day_to}
+    out = {d: m for d, m in ctx["manual"].items()
+           if day_from <= d <= day_to and not manual_day(emp, d)}
     sn = ctx.get("sched_name")
     if sn:
         try:
@@ -1588,7 +1629,7 @@ async def lesson_days_in_range(emp, day_from, day_to):
                        WHERE sched_name=? AND day BETWEEN ? AND ? GROUP BY day""",
                     (sn, day_from, day_to))
                 for d, m in await cur.fetchall():
-                    if d[:7] not in ctx["manual_months"] and d not in out:
+                    if d[:7] not in ctx["manual_months"] and d not in out and not manual_day(emp, d):
                         out[d] = m
         except Exception:
             pass

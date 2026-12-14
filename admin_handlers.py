@@ -1,4 +1,5 @@
 """Admin panel: FaceID boshqarish (sozlama+Excel hisobot), Ma'lumotlar, Xabar."""
+import html as _html
 import datetime as dt
 import calendar
 from aiogram import Router, F
@@ -211,31 +212,47 @@ async def add_phone(msg: Message, state: FSMContext):
 _DASHES = ("-", "—", "–", "yo'q", "yoq")
 
 
+_SCHED_PROMPT = (
+    "🗓 Ish grafigini <b>hafta kunlari</b> bo'yicha bitta xabarda yuboring:\n"
+    "<code>Dushanba-Juma 09:00-18:00\nShanba 09:00-14:00\nYakshanba -</code>\n\n"
+    "• Har kuni bir xil bo'lsa: <code>09:00-18:00</code>\n"
+    "• Grafiksiz: <code>-</code>\n"
+    "• O'quv bo'limi: yozilmagan kunlar dars jadvali bo'yicha hisoblanadi "
+    "(hammasi jadval bo'yicha bo'lsa <code>-</code>).")
+
+
+def parse_emp_schedule(text):
+    """Qaytaradi: ({single|week: ...}, None) yoki (None, xato matni)."""
+    val = text.strip()
+    if val.lower() in _DASHES:
+        return {}, None
+    m = _TIME_RANGE_RE.fullmatch(val)
+    if m:
+        h1, m1, h2, m2 = map(int, m.groups())
+        if h1 < 24 and h2 < 24 and m1 < 60 and m2 < 60:
+            return {"single": (f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}")}, None
+        return None, val
+    week, bad = parse_week_schedule(val)
+    if bad or not week:
+        return None, "\n".join(bad) or val
+    return {"week": week}, None
+
+
 @router.message(AddEmp.position, F.text)
 async def add_position(msg: Message, state: FSMContext):
     val = msg.text.strip()
     await state.update_data(position=None if val.lower() in _DASHES else val[:60])
     await state.set_state(AddEmp.schedule)
-    await msg.answer("Ish grafigi (format: 08:00-18:00).\n"
-                     "Grafik kerak bo'lmasa - (chiziqcha) yuboring:")
+    await msg.answer(_SCHED_PROMPT)
 
 
 @router.message(AddEmp.schedule, F.text)
 async def add_schedule(msg: Message, state: FSMContext):
-    val = msg.text.strip()
-    if val in ("-", "—", "–", "yo'q", "yoq"):
-        # grafiksiz — grafik yozilmaydi, kechikish/ortiqcha hisoblanmaydi
-        # (O'quv bo'limi ustozlari uchun dars jadvali bo'lsa — dars vaqti bo'yicha)
-        await state.update_data(ws="-", we="-")
-    else:
-        try:
-            ws, we = val.split("-")
-            dt.datetime.strptime(ws.strip(), "%H:%M")
-            dt.datetime.strptime(we.strip(), "%H:%M")
-        except ValueError:
-            await msg.answer("❌ Format noto'g'ri. Masalan: 08:00-18:00 yoki - (chiziqcha)")
-            return
-        await state.update_data(ws=ws.strip(), we=we.strip())
+    sched, err = parse_emp_schedule(msg.text)
+    if err:
+        await msg.answer(f"❌ Tushunilmadi:\n{_html.escape(err)}\n\n{_SCHED_PROMPT}")
+        return
+    await state.update_data(sched=sched)
     await state.set_state(None)
     await msg.answer("Kechikish hisoblansinmi?", reply_markup=kb.add_countlate_kb())
 
@@ -297,7 +314,7 @@ async def _create_employee(target, state: FSMContext, dep_id, branch_id=None):
     try:
         emp_id = await db.add_employee(
             data["username"], "", data["phone"], "-",
-            work_start=data["ws"], work_end=data["we"],
+            work_start="-", work_end="-",
             count_late=data.get("count_late", 1))
     except Exception as e:
         await target.answer(f"❌ Xatolik (telefon takrorlangan bo'lishi mumkin):\n{e}")
@@ -309,6 +326,8 @@ async def _create_employee(target, state: FSMContext, dep_id, branch_id=None):
         await db.set_employee_department(emp_id, dep_id)
     if branch_id:
         await db.set_employee_branch(emp_id, branch_id)
+    await db.set_employee_schedule(emp_id, **(data.get("sched") or {}))
+    sched_txt = db.schedule_label(await db.get_employee_by_id(emp_id))
     dep_name = ""
     if dep_id:
         d = await db.get_department(dep_id)
@@ -322,7 +341,7 @@ async def _create_employee(target, state: FSMContext, dep_id, branch_id=None):
     await target.answer(
         f"✅ Xodim qo'shildi!\n\n👤 Username: {data['username']}\n"
         f"💼 Lavozim: {data.get('position') or 'yo‘q'}\n"
-        f"📞 {data['phone']}\n🕐 {'yo‘q (grafiksiz)' if data['ws'] == '-' else data['ws'] + '-' + data['we']}\n"
+        f"📞 {data['phone']}\n🕐 {sched_txt}\n"
         f"⏰ Kechikish: {cl}{dep_name}{br_name}\n\n"
         f"Endi xodim botga /start bosib, shu raqam bilan kirsin.",
         reply_markup=kb.admin_menu())
@@ -406,11 +425,6 @@ async def emp_report(cb: CallbackQuery):
 @router.callback_query(F.data.startswith("edit:"))
 async def edit_field(cb: CallbackQuery, state: FSMContext):
     _, field, emp_id = cb.data.split(":")
-    if field == "schedule":
-        _e = await db.get_employee_by_id(int(emp_id))
-        if _e and _e.get("oquv"):
-            return await cb.answer("O'quv bo'limida ish grafigi yo'q — kechikish va jarima faqat "
-                                   "dars jadvali bo'yicha hisoblanadi.", show_alert=True)
     await state.set_state(EditEmp.value)
     await state.update_data(field=field, emp_id=int(emp_id))
     prompts = {
@@ -418,7 +432,7 @@ async def edit_field(cb: CallbackQuery, state: FSMContext):
         "phone": "Yangi telefon raqam (901234567):",
         "position": "💼 Yangi lavozim (masalan: O'qituvchi).\nO'chirish uchun - (chiziqcha) yuboring:",
         "faceid": "Yangi FaceID ID:",
-        "schedule": "Yangi ish grafigi (08:00-18:00).\nGrafiksiz qilish uchun - (chiziqcha) yuboring:",
+        "schedule": _SCHED_PROMPT,
     }
     await cb.message.answer(prompts.get(field, "Yangi qiymat:"))
     await cb.answer()
@@ -437,13 +451,12 @@ async def save_edit(msg: Message, state: FSMContext):
             await db.update_employee(emp_id, position=None if val.lower() in _DASHES else val[:60])
         elif field == "faceid":
             await db.update_employee(emp_id, faceid_user_id=val)
-        elif field == "schedule" and val in ("-", "—", "–", "yo'q", "yoq"):
-            await db.update_employee(emp_id, work_start="-", work_end="-")
         elif field == "schedule":
-            ws, we = val.split("-")
-            dt.datetime.strptime(ws.strip(), "%H:%M")
-            dt.datetime.strptime(we.strip(), "%H:%M")
-            await db.update_employee(emp_id, work_start=ws.strip(), work_end=we.strip())
+            sched, err = parse_emp_schedule(val)
+            if err:
+                await msg.answer(f"❌ Tushunilmadi:\n{_html.escape(err)}\n\n{_SCHED_PROMPT}")
+                return
+            await db.set_employee_schedule(emp_id, **sched)
     except Exception as e:
         await msg.answer(f"❌ Xatolik: {e}")
         return
@@ -2432,7 +2445,8 @@ async def lesson_img_month(cb: CallbackQuery, state: FSMContext):
         need = mins - 5
         lines.append(f"{reports.uz_date(d)} ({reports.uz_weekday(d)[:3]}): "
                      f"dars {mins // 60:02d}:{mins % 60:02d} → kelish {need // 60:02d}:{need % 60:02d}")
-    lines.append("\nShu oyda dars yo'q kunlar — dam olish (kechikish yozilmaydi).")
+    lines.append("\nShu oyda dars yo'q kunlar — dam olish (kechikish yozilmaydi)."
+                 "\nIsh vaqti qo'lda yozilgan hafta kunlarida o'sha vaqt ustun.")
     text = "\n".join(lines)
     for i in range(0, len(text), 3800):
         last = i + 3800 >= len(text)

@@ -79,6 +79,15 @@ async def _apply_schedule(emp, day, r, ctx):
     r["kerakli_min"] = None
     if not ctx or not ctx.get("is_lesson"):
         return
+    if db.manual_day(emp, day):
+        # Qo'lda yozilgan ish vaqti dars jadvalidan ustun (kechikish compute_day'da hisoblangan)
+        e = db.emp_on_day(emp, day)
+        if db.has_schedule(e):
+            h, m = map(int, e["work_start"].split(":"))
+            r["kerakli_min"] = h * 60 + m
+        else:
+            r["dam_olish"] = True
+        return
     if day[:7] in ctx.get("manual_months", set()):
         lesson_min = ctx["manual"].get(day)
     elif ctx.get("sched_name"):
@@ -148,19 +157,24 @@ async def _late_series(emp, day_from, day_to, for_bot=False):
     sched_name = await db.lesson_context(emp)
     series = _Series()
     series.prior = {}
+    series.hidden = set()   # botda yashirilgan, lekin sanaladigan dars kechikishlari
     for day in sorted(by_day):
         r = compute_day(emp, by_day[day])
         if not r:
             continue
         await _apply_schedule(emp, day, r, sched_name)
         _apply_exemption(emp, day, r, exempt_map)
+        had = r["kechikish_min"] if emp["count_late"] else 0
         if for_bot:
             _hide_lesson_late(r)
         late = r["kechikish_min"] if emp["count_late"] else 0
+        hidden = had > 0 and late == 0
         if day < day_from:          # davrdan oldingi kunlar faqat sanash uchun
-            if late > 0:
+            if had > 0:
                 series.prior[day[:7]] = series.prior.get(day[:7], 0) + 1
             continue
+        if hidden:
+            series.hidden.add(day)
         series.append((day, r, late))
     return series
 
@@ -183,6 +197,8 @@ def _apply_fines(series):
             rate = fine_rate(n)
             fine = late * rate
         else:
+            if day in getattr(series, "hidden", ()):
+                counts[ym] += 1
             n, rate, fine = counts[ym], 0, 0
         info[day] = (fine, n, rate)
         total += fine
