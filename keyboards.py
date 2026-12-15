@@ -97,7 +97,7 @@ def admin_faceid_kb():
         [InlineKeyboardButton(text="⚙️ Qurilma sozlamalari", callback_data="a:fset")],
         [InlineKeyboardButton(text="📝 Bildirishnoma matnlari", callback_data="a:tpl")],
         [InlineKeyboardButton(text="💰 Jarima ko'rinishi (xodimga)", callback_data="a:finetoggle")],
-        [InlineKeyboardButton(text="🕐 Ortiqcha ko'rinishi (xodimga)", callback_data="a:overtoggle")],
+        [InlineKeyboardButton(text="🏃 Vaqtli ketish jarimasi: yoqish/o'chirish", callback_data="a:earlyfine")],
         [InlineKeyboardButton(text="🗓 Dars jadval belgilash (rasm)", callback_data="a:lessonimg")],
         [InlineKeyboardButton(text="📥 Kirish-chiqish yuklash (Excel)", callback_data="a:attxls")],
         [InlineKeyboardButton(text="🚫 Kechikishni hisoblamaslik", callback_data="a:exempt")],

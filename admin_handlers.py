@@ -647,6 +647,18 @@ async def fine_set(cb: CallbackQuery):
     await cb.answer("Saqlandi ✅")
 
 
+@router.callback_query(F.data == "a:earlyfine")
+async def early_fine_toggle(cb: CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        return await cb.answer()
+    on = (await db.get_setting("early_fine", "1")) != "0"
+    await db.set_setting("early_fine", "0" if on else "1")
+    await cb.message.answer(
+        "🏃 Vaqtli ketish jarimasi: " + ("❌ O'CHIRILDI (faqat vaqt ko'rsatiladi)" if on else
+        "✅ YOQILDI (kech qolish bilan bir xil tarif)") + "\nQayta bosilsa teskarisiga o'zgaradi.")
+    await cb.answer("Saqlandi ✅")
+
+
 async def _over_mode():
     v = await db.get_setting("over_deps")
     if v == "all":
