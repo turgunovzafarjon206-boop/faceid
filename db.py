@@ -492,19 +492,34 @@ async def unbind_telegram(tg_id):
         await db.commit()
 
 
-async def reset_unverified_bindings_once():
-    """BIR MARTALIK: eski ulanishlar raqami tasdiqlanmagan — hammasi uziladi.
-    Qaytaradi: uzilgan telegram_id'lar."""
-    flag = "migr_verified_phone_v1"
-    if await get_setting(flag):
-        return []
+async def relink_from_backup(path):
+    """Zaxira (.db) fayldagi Telegram ulanishlarini qaytaradi — faqat:
+    xodim o'sha (id va telefon raqami hozirgisi bilan bir xil), hozir ulanmagan,
+    va o'sha Telegram akkaunt hozir boshqa xodimga ulanmagan bo'lsa.
+    Qaytaradi: (tiklandi, o'tkazib yuborildi)."""
+    import sqlite3
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        old = conn.execute(
+            "SELECT id, phone, telegram_id FROM employees WHERE telegram_id IS NOT NULL").fetchall()
+    finally:
+        conn.close()
+    restored = skipped = 0
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT telegram_id FROM employees WHERE telegram_id IS NOT NULL")
-        ids = [r[0] for r in await cur.fetchall()]
-        await db.execute("UPDATE employees SET telegram_id=NULL")
+        for emp_id, phone, tg in old:
+            cur = await db.execute("SELECT phone, telegram_id FROM employees WHERE id=?", (emp_id,))
+            row = await cur.fetchone()
+            if not row or row[1] or normalize_phone(row[0]) != normalize_phone(phone):
+                skipped += 1
+                continue
+            cur = await db.execute("SELECT 1 FROM employees WHERE telegram_id=?", (tg,))
+            if await cur.fetchone():
+                skipped += 1
+                continue
+            await db.execute("UPDATE employees SET telegram_id=? WHERE id=?", (tg, emp_id))
+            restored += 1
         await db.commit()
-    await set_setting(flag, now_local().isoformat())
-    return ids
+    return restored, skipped
 
 
 async def list_employees(active_only=True):

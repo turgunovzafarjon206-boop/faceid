@@ -83,6 +83,10 @@ class AdminAdd(StatesGroup):
     value = State()
 
 
+class RelinkState(StatesGroup):
+    wait_file = State()
+
+
 class RestoreState(StatesGroup):
     wait_file = State()
 
@@ -1395,6 +1399,48 @@ async def backup_db(cb: CallbackQuery):
         FSInputFile(DB_PATH, filename=f"backup_{ts}.db"),
         caption="💾 Bazaning zaxira nusxasi.\nUni saqlab qo'ying — kerak bo'lsa 'Tiklash' orqali qaytarasiz.")
     await cb.answer()
+
+
+@router.callback_query(F.data == "a:relink")
+async def relink_start(cb: CallbackQuery, state: FSMContext):
+    if not is_super(cb.from_user.id):
+        return await cb.answer("Faqat asosiy admin", show_alert=True)
+    n = len(await db.unlinked_employees())
+    await state.set_state(RelinkState.wait_file)
+    await cb.message.answer(
+        f"🔗 Telegram ulanishlarini zaxiradan tiklash.\nHozir botga ulanmagan xodimlar: {n} ta.\n\n"
+        "Yangilanishdan OLDIN olingan zaxira (.db) faylini yuboring. Faqat Telegram ulanishlari "
+        "qaytariladi, boshqa ma'lumotlar o'zgarmaydi.\n"
+        "Telefon raqami o'shandan beri o'zgargan xodimlar tiklanmaydi.")
+    await cb.answer()
+
+
+@router.message(RelinkState.wait_file, F.document)
+async def relink_got_file(msg: Message, state: FSMContext):
+    if not is_super(msg.from_user.id):
+        return
+    doc = msg.document
+    if not (doc.file_name or "").endswith(".db"):
+        await msg.answer("❌ Faqat .db fayl yuboring.")
+        return
+    import os
+    path = f"/tmp/relink_{doc.file_unique_id}.db"
+    await msg.bot.download(doc, destination=path)
+    await state.clear()
+    try:
+        restored, skipped = await db.relink_from_backup(path)
+    except Exception as e:
+        await msg.answer(f"❌ Bu to'g'ri zaxira fayli emas: {e}", reply_markup=kb.admin_menu())
+        return
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+    left = len(await db.unlinked_employees())
+    await msg.answer(
+        f"✅ Tiklandi: {restored} ta xodim\n⏭ O'tkazib yuborildi: {skipped} ta "
+        "(raqam o'zgargan, allaqachon ulangan yoki xodim yo'q)\n"
+        f"🔴 Hali ulanmagan: {left} ta — ular /start bosib, tugma orqali raqam yuborishi kerak.",
+        reply_markup=kb.admin_menu())
 
 
 @router.callback_query(F.data == "a:restore")

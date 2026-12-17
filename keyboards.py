@@ -221,6 +221,7 @@ def admin_data_kb():
          InlineKeyboardButton(text="👔 Rollar", callback_data="a:roles")],
         [InlineKeyboardButton(text="💾 Zaxira nusxa", callback_data="a:backup"),
          InlineKeyboardButton(text="♻️ Tiklash", callback_data="a:restore")],
+        [InlineKeyboardButton(text="🔗 Telegram ulanishlarini zaxiradan tiklash", callback_data="a:relink")],
     ])
 
 
