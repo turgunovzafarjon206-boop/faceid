@@ -121,14 +121,19 @@ def _hide_lesson_late(r):
 
 
 def _apply_exemption(emp, day, r, exempt_map):
-    """Kechirim qo'llaydi. Qaytaradi: None | ('day', None) | ('time', from_min).
-    'day'  -> butun kun uchun kechikish hisoblanmaydi.
+    """Kechirim qo'llaydi. Qaytaradi: None | ('out', None) | ('day', None) | ('time', from_min).
+    'out'  -> faqat vaqtli ketish hisoblanmaydi (kech qolish odatdagidek).
+    'day'  -> kech qolish hisoblanmaydi (scope 'all' bo'lsa vaqtli ketish ham).
     'time' -> kechikish admin kiritgan vaqtdan boshlab hisoblanadi."""
     if day not in exempt_map:
         return None
-    from_min = exempt_map[day]
-    if from_min is None:
+    ex = exempt_map[day]
+    if ex.early:
         r["erta_min"] = 0
+    if not ex.late:
+        return ("out", None)
+    from_min = ex.from_min
+    if from_min is None:
         r["kechikish_min"] = 0
         r["kech_qoldi"] = False
         return ("day", None)
@@ -194,16 +199,19 @@ def _apply_fines(series):
     total = 0
     info = {}
     early_on = getattr(series, "early_fine", True)
+    parts = {}
     for day, r, late in series:
         ym = day[:7]
         if ym not in counts:
             counts[ym] = prior.get(ym, 0)
         fine = 0
         rate = 0
+        late_fine = early_fine = 0
         if late > 0:
             counts[ym] += 1
             rate = fine_rate(counts[ym])
-            fine += late * rate
+            late_fine = late * rate
+            fine += late_fine
         elif day in getattr(series, "hidden", ()):
             counts[ym] += 1
         # Vaqtli ketish — kech qolish bilan bir xil hisob (bir xil tarif, umumiy sanoq)
@@ -211,9 +219,15 @@ def _apply_fines(series):
         if early > 0:
             counts[ym] += 1
             rate = fine_rate(counts[ym])
-            fine += early * rate
+            early_fine = early * rate
+            fine += early_fine
         info[day] = (fine, counts[ym], rate)
+        parts[day] = (late_fine, early_fine)
         total += fine
+    try:
+        series.parts = parts          # {day: (kirish jarimasi, chiqish jarimasi)}
+    except AttributeError:
+        pass
     return info, total
 
 
@@ -359,6 +373,7 @@ async def daily_text(emp, day: str, for_admin=False) -> str:
     await _apply_schedule(emp, day, r, sched_name)
     # Kechirim (kun yoki vaqt bo'yicha)
     had_late = r["kechikish_min"] > 0
+    had_early = r.get("erta_min", 0) > 0
     exempt_map = await db.exempt_map_for(emp["id"])
     ex = _apply_exemption(emp, day, r, exempt_map)
     lesson_day = bool(r.get("lesson_based"))
@@ -370,13 +385,17 @@ async def daily_text(emp, day: str, for_admin=False) -> str:
             if ex and ex[0] == "time":
                 note = f" (hisob {ex[1] // 60:02d}:{ex[1] % 60:02d} dan)"
             txt += f"\n❗️Kech qolish: {r['kechikish_min']} daqiqa{note}"
-        elif ex and ex[0] == "day" and had_late:
+        elif ex and ex[0] in ("day", "time") and had_late:
             txt += "\n⏰ Kech qolish: hisobga olinmadi (kechirim) ✅"
         else:
             txt += "\n⏰ Kech qolish: yo'q ✅"
     txt += f"\n⏱ Ishlangan vaqt: {fmt_duration(r['ishlangan_min'])}"
     if emp["count_late"] and r.get("erta_min", 0) > 0:
         txt += f"\n🏃 Vaqtli ketish: {fmt_duration(r['erta_min'])}"
+    elif emp["count_late"] and had_early and day in exempt_map and exempt_map[day].early:
+        txt += "\n🏃 Vaqtli ketish: hisobga olinmadi (kechirim) ✅"
+    if for_admin and r.get("ortiqcha_min", 0) > 0:
+        txt += f"\n✅ Ortiqcha ishlangan: {fmt_duration(r['ortiqcha_min'])}"
 
     # Jarima (oy boshidan shu kungacha necha marta kech qolgani bo'yicha)
     if emp["count_late"] and (r["kechikish_min"] > 0 or r.get("erta_min", 0) > 0):
@@ -401,9 +420,12 @@ async def period_text(emp, day_from: str, day_to: str, title: str, for_admin=Fal
     worked_days = 0
     early_total = 0
     early_days = 0
+    over_total = 0
     lines = []
     for day, r, late in series:
         worked_days += 1
+        over = r.get("ortiqcha_min", 0) if for_admin else 0
+        over_total += over
         worked_total += r["ishlangan_min"]
         late_total += late
         early = r.get("erta_min", 0)
@@ -416,6 +438,8 @@ async def period_text(emp, day_from: str, day_to: str, title: str, for_admin=Fal
         chiqish = r["chiqish"].strftime("%H:%M") if r["chiqish"] else "-"
         late_part = f"❗️Kech qolish {late} daqiqa" if late > 0 else ""
         over_part = f" 🏃Vaqtli ketish {fmt_duration(early)}" if early > 0 else ""
+        if over > 0:
+            over_part += f" ✅Ortiqcha {fmt_duration(over)}"
         lines.append(f"{uz_date(day)} {kirish}-{chiqish} | "
                      f"{fmt_duration(r['ishlangan_min'])}{late_part}{over_part}")
 
@@ -426,6 +450,8 @@ async def period_text(emp, day_from: str, day_to: str, title: str, for_admin=Fal
         f"✅ Ishlagan kun: {worked_days} kun\n"
         f"⏱ Ishlagan vaqt: {fmt_duration(worked_total)}\n"
     )
+    if for_admin and over_total > 0:
+        summary += f"✅ Ortiqcha ishlangan: {fmt_duration(over_total)}\n"
     if emp["count_late"] and (late_total or db.has_schedule(emp) or emp.get("week_sched")):
         summary += (f"⏰ Kech qolish vaqti: {fmt_duration(late_total)}\n"
                     f"🔴 Kech qolgan kun: {late_days} kun\n"
@@ -481,7 +507,7 @@ async def build_period_excel(employees, day_from, day_to, title):
     ws.title = "Umumiy"
     ws.append(["Xodim", "Lavozim", "Telefon", "Bo'lim", "Filial", "Ishlagan kun", "Ishlangan vaqt",
                "Soat (jami)", "Kech qolgan kun", "Kech qolish (daqiqa)", "Vaqtli ketgan kun",
-               "Vaqtli ketish (daqiqa)", "Jarima (so'm)"])
+               "Vaqtli ketish (daqiqa)", "Ortiqcha ishlangan", "Jarima (so'm)"])
 
     used_names = {"umumiy"}
     # bo'lim nomlari keshi
@@ -517,9 +543,10 @@ async def build_period_excel(employees, day_from, day_to, title):
         _pos = f"  |  💼 {db.position_label(emp)}" if db.position_label(emp) else ""
         sheet.append([f"👤 {db.full_name(emp)}{_pos}  |  📞 {emp['phone']}  |  🏢 {_dep}  |  🏬 {_br}"])
         sheet.append(["Sana", "Hafta kuni", "Darsga kelish vaqti", "Kirish", "Chiqish",
-                      "Ishlangan vaqt", "Kechikish (daqiqa)", "Vaqtli ketish (daqiqa)", "Jarima (so'm)"])
+                      "Ishlangan vaqt", "Kechikish (daqiqa)", "Vaqtli ketish (daqiqa)",
+                      "Ortiqcha (daqiqa)", "Jarima (so'm)"])
 
-        early_total = early_days = 0
+        early_total = early_days = over_total = 0
         # Oldindan belgilangan dars kunlari (FaceID qaydi hali bo'lmasa ham qator chiqadi)
         lesson_days = await db.lesson_days_in_range(emp, day_from, day_to)
         by_day = {day: (r, late) for day, r, late in series}
@@ -528,7 +555,7 @@ async def build_period_excel(employees, day_from, day_to, title):
                 need = lesson_days[day] - 5
                 sheet.append([uz_date(day), uz_weekday(day),
                               f"{need // 60:02d}:{need % 60:02d}",
-                              "-", "-", "-", 0, 0, 0])
+                              "-", "-", "-", 0, 0, 0, 0])
                 continue
             r, late = by_day[day]
             worked_days += 1
@@ -536,6 +563,8 @@ async def build_period_excel(employees, day_from, day_to, title):
             late_total += late
             early = r.get("erta_min", 0)
             early_total += early
+            over = r.get("ortiqcha_min", 0)
+            over_total += over
             if early > 0:
                 early_days += 1
             if late > 0:
@@ -552,6 +581,7 @@ async def build_period_excel(employees, day_from, day_to, title):
                 fmt_duration(r["ishlangan_min"]),
                 late,
                 early,
+                over,
                 fine,
             ])
 
@@ -565,10 +595,11 @@ async def build_period_excel(employees, day_from, day_to, title):
         sheet.append(["Jami kechikish (daqiqa)", late_total])
         sheet.append(["Vaqtli ketgan kun", early_days])
         sheet.append(["Jami vaqtli ketish (daqiqa)", early_total])
+        sheet.append(["Ortiqcha ishlangan", fmt_duration(over_total)])
         sheet.append(["Jami jarima (so'm)", fine_total if emp["count_late"] else 0])
 
         # sarlavha (2-qator) bezaklari
-        for c in range(1, 10):
+        for c in range(1, 11):
             cell = sheet.cell(row=2, column=c)
             cell.fill = _HEAD_FILL
             cell.font = _HEAD_FONT
@@ -581,11 +612,11 @@ async def build_period_excel(employees, day_from, day_to, title):
             await dep_name(emp.get("department_id")),
             await br_name(emp.get("branch_id")),
             worked_days, fmt_duration(worked_total), round(worked_total / 60, 1),
-            late_days, late_total, early_days, early_total,
+            late_days, late_total, early_days, early_total, fmt_duration(over_total),
             fine_total if emp["count_late"] else 0,
         ])
 
-    _style_header(ws, 13)
+    _style_header(ws, 14)
     _autosize(ws)
     ws.freeze_panes = "A2"
 
@@ -730,13 +761,17 @@ async def build_employees_excel():
     return path
 
 
-async def day_fine(emp, day):
-    """Xodimning shu kungi jarimasi (so'm). Oy boshidan shu kungacha necha marta kech qolgani hisobga olinadi."""
+async def day_fine(emp, day, part=None):
+    """Xodimning shu kungi jarimasi (so'm). Oy boshidan shu kungacha necha marta kech qolgani hisobga olinadi.
+    part='in' — faqat kirish (kech qolish), 'out' — faqat chiqish (vaqtli ketish) jarimasi."""
     if not emp.get("count_late"):
         return 0
     first, _ = _month_bounds(day)
     series = await _late_series(emp, first, day)
     info, _ = _apply_fines(series)
+    if part in ("in", "out"):
+        lf, ef = getattr(series, "parts", {}).get(day, (0, 0))
+        return lf if part == "in" else ef
     return info.get(day, (0, 0, 0))[0]
 
 
@@ -836,8 +871,8 @@ async def early_leave_text(emp, day):
         await _apply_schedule(emp, day, r, await db.lesson_context(emp))
         if r.get("lesson_based"):
             return None
-    ex = (await db.exempt_map_for(emp["id"])).get(day, "none")
-    if ex is None:                       # butun kunga kechirim berilgan
+    ex = (await db.exempt_map_for(emp["id"])).get(day)
+    if ex and ex.early:                  # chiqishga kechirim berilgan
         return None
     vals = await _alert_values(emp, day)
     vals.update(left=last_ts.strftime("%H:%M"), early=fmt_duration(early), early_min=str(early))
@@ -965,13 +1000,13 @@ async def discipline_lists(emps, day_from, day_to):
             await _apply_schedule(emp, day, r, ctx)
             if r.get("lesson_based"):
                 continue
-            ex = exempt_map.get(day, "none")
+            ex = exempt_map.get(day)
             _apply_exemption(emp, day, r, exempt_map)
             if r.get("kechikish_min", 0) > 0 and r.get("kirish"):
                 late.setdefault(base["id"], (base, []))[1].append(
                     (day, emp["work_start"], r["kirish"].strftime("%H:%M"), r["kechikish_min"]))
             # Erta ketish: kunning oxirgi qaydi 'chiqish' va u ish tugashidan oldin
-            if night or ex is None:
+            if night or (ex and ex.early):
                 continue
             if day == today and now_min < end_min + 2:
                 continue                  # bugun ish vaqti hali tugamagan

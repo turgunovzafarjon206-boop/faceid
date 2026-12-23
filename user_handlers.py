@@ -20,6 +20,7 @@ class UserState(StatesGroup):
     wait_date = State()
     hr_wait = State()
     exreq_date = State()
+    exreq_kind = State()
     exreq_reason = State()
 
 
@@ -337,13 +338,48 @@ async def exreq_month(cb: CallbackQuery, state: FSMContext):
 async def exreq_day_pick(cb: CallbackQuery, state: FSMContext):
     day = cb.data.split(":")[1]
     await state.update_data(exreq_day=day)
-    await state.set_state(UserState.exreq_reason)
+    await state.set_state(UserState.exreq_kind)
     try:
         await cb.message.edit_text(f"📅 Tanlangan kun: {reports.uz_date(day)}")
     except Exception:
         pass
-    await cb.message.answer(f"📅 {reports.uz_date(day)}\nEndi sababini yozing:")
+    await cb.message.answer(_KIND_ASK.format(day=reports.uz_date(day)), reply_markup=kb.exreq_kind_kb())
     await cb.answer()
+
+
+_KIND_ASK = "📅 {day}\nJarima qaysi qism uchun hisoblanmasin?"
+KIND_NAMES = {"in": "Kirish (kech qolish)", "out": "Chiqish (vaqtli ketish)"}
+
+
+@router.callback_query(F.data.startswith("xrk:"))
+async def exreq_kind_pick(cb: CallbackQuery, state: FSMContext):
+    kind = cb.data.split(":")[1]
+    data = await state.get_data()
+    day = data.get("exreq_day")
+    if kind not in KIND_NAMES or not day:
+        await cb.answer("Qaytadan boshlang", show_alert=True)
+        return
+    await state.update_data(exreq_kind=kind)
+    await state.set_state(UserState.exreq_reason)
+    try:
+        await cb.message.edit_text(f"📅 {reports.uz_date(day)}\n🔖 {KIND_NAMES[kind]}")
+    except Exception:
+        pass
+    await cb.message.answer("Endi sababini yozing:")
+    await cb.answer()
+
+
+@router.message(UserState.exreq_kind, F.text)
+async def exreq_kind_text(msg: Message, state: FSMContext):
+    t = msg.text.strip()
+    kind = "in" if t.startswith("1") else "out" if t.startswith("2") else None
+    if not kind:
+        await msg.answer("👆 «Kirish uchun» yoki «Chiqish uchun» tugmasini bosing.",
+                         reply_markup=kb.exreq_kind_kb())
+        return
+    await state.update_data(exreq_kind=kind)
+    await state.set_state(UserState.exreq_reason)
+    await msg.answer(f"🔖 {KIND_NAMES[kind]}\nEndi sababini yozing:")
 
 
 @router.message(UserState.exreq_date, F.text)
@@ -354,8 +390,8 @@ async def exreq_date(msg: Message, state: FSMContext):
         await msg.answer("👆 Iltimos, yuqoridagi kalendardan kunni tanlang.")
         return
     await state.update_data(exreq_day=day)
-    await state.set_state(UserState.exreq_reason)
-    await msg.answer(f"📅 {reports.uz_date(day)}\nEndi sababini yozing:")
+    await state.set_state(UserState.exreq_kind)
+    await msg.answer(_KIND_ASK.format(day=reports.uz_date(day)), reply_markup=kb.exreq_kind_kb())
 
 
 @router.message(UserState.exreq_reason, F.text)
@@ -363,15 +399,16 @@ async def exreq_reason(msg: Message, state: FSMContext):
     emp = await db.get_employee_by_telegram(msg.from_user.id)
     data = await state.get_data()
     day = data.get("exreq_day")
+    kind = data.get("exreq_kind")
     await state.clear()
-    if not emp or not day:
+    if not emp or not day or kind not in KIND_NAMES:
         await msg.answer("Qaytadan urinib ko'ring.", reply_markup=kb.user_menu())
         return
     reason = msg.text.strip()[:1000]
-    req_id = await db.create_exempt_request(emp["id"], day, reason)
+    req_id = await db.create_exempt_request(emp["id"], day, reason, kind)
 
     import admin_handlers
-    fine = await reports.day_fine(emp, day)
+    fine = await reports.day_fine(emp, day, kind)
     role = await db.get_role(emp["id"])
     dep = ""
     if emp.get("department_id"):
@@ -382,7 +419,8 @@ async def exreq_reason(msg: Message, state: FSMContext):
     text = (f"📝 <b>Jarima hisoblamaslik so'rovi</b>\n\n"
             f"👤 {db.full_name(emp)}{role_txt}{dep}\n"
             f"📅 Sana: {reports.uz_date(day)}\n"
-            f"💰 Shu kungi jarima: <b>{reports.fmt_sum(fine)} so'm</b>\n"
+            f"🔖 Turi: <b>{KIND_NAMES[kind]}</b>\n"
+            f"💰 Shu qism uchun jarima: <b>{reports.fmt_sum(fine)} so'm</b>\n"
             f"💬 Sabab: {reason}\n\n"
             f"— O'sha kungi qayd —\n{summary}")
     recipients = await admin_handlers.exreq_recipients(emp)
@@ -405,5 +443,6 @@ async def exreq_reason(msg: Message, state: FSMContext):
     if "admin" in sent_roles:
         who.append("adminga")
     await msg.answer(f"✅ So'rovingiz {', '.join(who)} yuborildi.\n"
-                     f"💰 {reports.uz_date(day)} kungi jarima: {reports.fmt_sum(fine)} so'm\n"
+                     f"🔖 {KIND_NAMES[kind]}\n"
+                     f"💰 {reports.uz_date(day)} kungi jarima (shu qism): {reports.fmt_sum(fine)} so'm\n"
                      "Qaror chiqqach sizga xabar keladi.", reply_markup=kb.user_menu())

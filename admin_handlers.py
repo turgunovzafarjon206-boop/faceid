@@ -2573,7 +2573,8 @@ async def exreq_decide(cb: CallbackQuery):
     if not await can_decide(cb.from_user.id, emp):
         return await cb.answer("⛔ Sizda bu so'rovni belgilash huquqi yo'q", show_alert=True)
 
-    fine = await reports.day_fine(emp, req["day"])   # belgilashdan oldingi jarima
+    kind = req.get("kind")                           # 'in' / 'out' / None (eski so'rov — butun kun)
+    fine = await reports.day_fine(emp, req["day"], kind)   # belgilashdan oldingi jarima
     status = "approved" if action == "ok" else "rejected"
     if not await db.decide_exempt_request(req["id"], status, cb.from_user.id):
         done = await db.get_exempt_request(req["id"])
@@ -2585,9 +2586,12 @@ async def exreq_decide(cb: CallbackQuery):
         return await cb.answer(f"Allaqachon belgilangan: {who}", show_alert=True)
 
     if status == "approved":
-        await db.add_exemptions([emp["id"]], req["day"], None)
+        await db.add_exemptions([emp["id"]], req["day"], None, scope=kind or "all")
     who = await person_name(cb.from_user.id)
     day_txt = reports.uz_date(req["day"])
+    if kind:
+        import user_handlers
+        day_txt += f" ({user_handlers.KIND_NAMES[kind].lower()})"
     fine_txt = f"{reports.fmt_sum(fine)} so'm"
     if status == "approved":
         stamp = f"✅ <b>Belgilandi: jarima hisoblanmaydi</b> ({fine_txt})\n👤 Belgiladi: {who}"

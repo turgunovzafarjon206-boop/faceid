@@ -208,6 +208,7 @@ async def init_db():
         _ecols = [r[1] for r in await cur.fetchall()]
         if "from_min" not in _ecols:
             await db.execute("ALTER TABLE late_exemptions ADD COLUMN from_min INTEGER")
+        await _migrate_exempt_scope(db)
         await db.commit()
 
 
@@ -1122,6 +1123,45 @@ async def search_employees(query, linked_only=True, include_inactive=False):
 
 
 # ==================== Kechikishni hisoblamaslik (kechirim) ====================
+from typing import NamedTuple
+
+
+class Ex(NamedTuple):
+    """Kun kechirimi. scope: 'all' — kirish va chiqish, 'in' — faqat kirish (kech qolish),
+    'out' — faqat chiqish (vaqtli ketish). from_min — kech qolish shu vaqtdan hisoblanadi."""
+    from_min: object
+    scope: str
+
+    @property
+    def late(self):
+        return self.scope in ("all", "in")
+
+    @property
+    def early(self):
+        return self.scope in ("all", "out")
+
+
+async def _migrate_exempt_scope(db):
+    cur = await db.execute("PRAGMA table_info(late_exemptions)")
+    if "scope" not in [r[1] for r in await cur.fetchall()]:
+        await db.execute("ALTER TABLE late_exemptions ADD COLUMN scope TEXT")
+    # Eski yozuvlar: butun kun -> 'all', vaqt bo'yicha -> 'in' (avvalgi ma'nosi)
+    await db.execute("UPDATE late_exemptions SET scope = CASE WHEN from_min IS NULL "
+                     "THEN 'all' ELSE 'in' END WHERE scope IS NULL")
+    cur = await db.execute("PRAGMA table_info(exempt_requests)")
+    cols = [r[1] for r in await cur.fetchall()]
+    if cols and "kind" not in cols:
+        await db.execute("ALTER TABLE exempt_requests ADD COLUMN kind TEXT")
+
+
+def _merge_scope(old, new):
+    if not old or old == new:
+        return new
+    if "all" in (old, new):
+        return "all"
+    return "all"     # 'in' + 'out'
+
+
 async def _ensure_exempt_table(db):
     await db.execute(
         """CREATE TABLE IF NOT EXISTS late_exemptions (
@@ -1131,18 +1171,31 @@ async def _ensure_exempt_table(db):
     cols = [r[1] for r in await cur.fetchall()]
     if "from_min" not in cols:
         await db.execute("ALTER TABLE late_exemptions ADD COLUMN from_min INTEGER")
+    await _migrate_exempt_scope(db)
 
 
-async def add_exemptions(emp_ids, day, from_min=None):
-    """from_min=None -> butun kun uchun kechikish hisoblanmaydi.
-    from_min=<daqiqa> -> shu vaqtdan boshlab kechikish hisoblanadi (masalan 9:30 -> 570)."""
+async def add_exemptions(emp_ids, day, from_min=None, scope=None):
+    """scope=None: from_min=None -> butun kun (kirish va chiqish), from_min=<daqiqa> -> faqat kirish,
+    kechikish shu vaqtdan boshlab hisoblanadi. scope='in'/'out' — faqat kirish / faqat chiqish;
+    o'sha kunning boshqa qismiga berilgan kechirim saqlanib qoladi."""
+    if scope is None:
+        scope = "all" if from_min is None else "in"
     async with aiosqlite.connect(DB_PATH) as db:
         await _ensure_exempt_table(db)
         for eid in emp_ids:
+            cur = await db.execute(
+                "SELECT from_min, scope FROM late_exemptions WHERE employee_id=? AND day=?",
+                (int(eid), day))
+            old = await cur.fetchone()
+            fm, sc = from_min, scope
+            if old:
+                sc = _merge_scope(old[1], scope)
+                if scope == "out":
+                    fm = old[0]          # kirish qismidagi vaqt saqlanadi
             await db.execute(
-                "INSERT OR REPLACE INTO late_exemptions(employee_id,day,created_at,from_min) "
-                "VALUES(?,?,?,?)",
-                (int(eid), day, now_local().isoformat(), from_min))
+                "INSERT OR REPLACE INTO late_exemptions(employee_id,day,created_at,from_min,scope) "
+                "VALUES(?,?,?,?,?)",
+                (int(eid), day, now_local().isoformat(), fm, sc))
         await db.commit()
 
 
@@ -1157,12 +1210,14 @@ async def is_exempt(emp_id, day):
 
 
 async def exempt_map_for(emp_id):
-    """Xodimning kechirimlari: {day: from_min yoki None} (bitta so'rovda)."""
+    """Xodimning kechirimlari: {day: Ex(from_min, scope)} (bitta so'rovda)."""
     try:
         async with aiosqlite.connect(DB_PATH) as db:
+            await _ensure_exempt_table(db)
             cur = await db.execute(
-                "SELECT day, from_min FROM late_exemptions WHERE employee_id=?", (emp_id,))
-            return {r[0]: r[1] for r in await cur.fetchall()}
+                "SELECT day, from_min, scope FROM late_exemptions WHERE employee_id=?", (emp_id,))
+            return {r[0]: Ex(r[1], r[2] or ("all" if r[1] is None else "in"))
+                    for r in await cur.fetchall()}
     except Exception:
         return {}
 
@@ -1176,11 +1231,13 @@ async def list_exemptions():
     try:
         async with aiosqlite.connect(DB_PATH) as db:
             cur = await db.execute(
-                """SELECT x.employee_id, x.day, e.first_name, e.last_name, x.from_min
+                """SELECT x.employee_id, x.day, e.first_name, e.last_name, x.from_min, x.scope
                    FROM late_exemptions x JOIN employees e ON e.id=x.employee_id
                    ORDER BY x.day DESC, e.first_name""")
             return [{"emp_id": r[0], "day": r[1], "first_name": r[2],
-                     "last_name": r[3], "from_min": r[4]} for r in await cur.fetchall()]
+                     "last_name": r[3], "from_min": r[4],
+                     "scope": r[5] or ("all" if r[4] is None else "in")}
+                    for r in await cur.fetchall()]
     except Exception:
         return []
 
@@ -1616,14 +1673,19 @@ async def _ensure_exreq(db):
                id INTEGER PRIMARY KEY AUTOINCREMENT, employee_id INTEGER NOT NULL,
                day TEXT NOT NULL, reason TEXT, status TEXT DEFAULT 'pending',
                created_at TEXT, decided_by INTEGER)""")
+    cur = await db.execute("PRAGMA table_info(exempt_requests)")
+    if "kind" not in [r[1] for r in await cur.fetchall()]:
+        await db.execute("ALTER TABLE exempt_requests ADD COLUMN kind TEXT")
 
 
-async def create_exempt_request(emp_id, day, reason):
+async def create_exempt_request(emp_id, day, reason, kind=None):
+    """kind: 'in' — kirish (kech qolish), 'out' — chiqish (vaqtli ketish)."""
     async with aiosqlite.connect(DB_PATH) as db:
         await _ensure_exreq(db)
         cur = await db.execute(
-            "INSERT INTO exempt_requests(employee_id,day,reason,status,created_at) VALUES(?,?,?,?,?)",
-            (emp_id, day, reason, "pending", now_local().isoformat()))
+            "INSERT INTO exempt_requests(employee_id,day,reason,status,created_at,kind) "
+            "VALUES(?,?,?,?,?,?)",
+            (emp_id, day, reason, "pending", now_local().isoformat(), kind))
         await db.commit()
         return cur.lastrowid
 
@@ -1631,14 +1693,15 @@ async def create_exempt_request(emp_id, day, reason):
 async def get_exempt_request(req_id):
     try:
         async with aiosqlite.connect(DB_PATH) as db:
+            await _ensure_exreq(db)
             cur = await db.execute(
-                "SELECT id,employee_id,day,reason,status,decided_by FROM exempt_requests WHERE id=?",
+                "SELECT id,employee_id,day,reason,status,decided_by,kind FROM exempt_requests WHERE id=?",
                 (req_id,))
             r = await cur.fetchone()
             if not r:
                 return None
             return {"id": r[0], "employee_id": r[1], "day": r[2], "reason": r[3],
-                    "status": r[4], "decided_by": r[5]}
+                    "status": r[4], "decided_by": r[5], "kind": r[6]}
     except Exception:
         return None
 

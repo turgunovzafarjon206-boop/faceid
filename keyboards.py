@@ -518,12 +518,21 @@ def ex_days_kb(days, mode):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def exreq_kind_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="1️⃣ Kirish uchun (kech qolish)", callback_data="xrk:in")],
+        [InlineKeyboardButton(text="2️⃣ Chiqish uchun (vaqtli ketish)", callback_data="xrk:out")],
+    ])
+
+
 def exemptions_list_kb(items):
     rows = []
     for it in items[:40]:
         nm = (str(it['first_name'] or '') + ' ' + str(it['last_name'] or '')).strip()
         fm = it.get("from_min")
-        tag = "kun" if fm is None else f"{fm // 60:02d}:{fm % 60:02d} dan"
+        sc = it.get("scope") or ("all" if fm is None else "in")
+        tm = f" {fm // 60:02d}:{fm % 60:02d} dan" if fm is not None else ""
+        tag = {"all": "kirish+chiqish", "in": "kirish", "out": "chiqish"}[sc] + tm
         rows.append([InlineKeyboardButton(
             text=f"🗑 {it['day']} — {nm} ({tag})", callback_data=f"exdel:{it['emp_id']}:{it['day']}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
