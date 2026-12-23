@@ -326,14 +326,21 @@ def compute_day(emp, events):
         if first_in > limit:
             late_min = int((first_in - start_dt).total_seconds() // 60)
 
-    # Ish grafigidan ortiqcha ishlangan (chiqish ish oxiridan keyin)
-    overtime = 0
+    # Ish grafigidan ortiqcha ishlangan: grafikdan OLDIN (ish boshlanishidan oldin kelgan)
+    # + grafikdan KEYIN (ish tugagandan keyin ketgan)
+    over_before = over_after = 0
     if last_out and db.has_schedule(emp):
         we = _parse_hm(emp["work_end"])
         end_dt = last_out.replace(hour=we.hour, minute=we.minute,
                                   second=0, microsecond=0)
         if last_out > end_dt:
-            overtime = int((last_out - end_dt).total_seconds() // 60)
+            over_after = int((last_out - end_dt).total_seconds() // 60)
+    if first_in and last_out and last_out > first_in and db.has_schedule(emp):
+        ws0 = _parse_hm(emp["work_start"])
+        start_dt = first_in.replace(hour=ws0.hour, minute=ws0.minute, second=0, microsecond=0)
+        if first_in < start_dt:
+            over_before = int((min(start_dt, last_out) - first_in).total_seconds() // 60)
+    overtime = over_before + over_after
 
     # Vaqtli ketish: kunning oxirgi qaydi 'chiqish' va u ish tugashidan oldin (tungi smena emas)
     early = 0
@@ -355,6 +362,8 @@ def compute_day(emp, events):
         "kechikish_min": late_min,
         "kech_qoldi": late_min > 0,
         "ortiqcha_min": overtime,
+        "ortiqcha_oldin": over_before,
+        "ortiqcha_keyin": over_after,
         "erta_min": early,
     }
 
@@ -395,7 +404,7 @@ async def daily_text(emp, day: str, for_admin=False) -> str:
     elif emp["count_late"] and had_early and day in exempt_map and exempt_map[day].early:
         txt += "\n🏃 Vaqtli ketish: hisobga olinmadi (kechirim) ✅"
     if for_admin and r.get("ortiqcha_min", 0) > 0:
-        txt += f"\n✅ Ortiqcha ishlangan: {fmt_duration(r['ortiqcha_min'])}"
+        txt += f"\n✅ Ortiqcha ishlangan: {fmt_duration(r['ortiqcha_min'])}{_over_split(r)}"
 
     # Jarima (oy boshidan shu kungacha necha marta kech qolgani bo'yicha)
     if emp["count_late"] and (r["kechikish_min"] > 0 or r.get("erta_min", 0) > 0):
@@ -410,6 +419,18 @@ async def daily_text(emp, day: str, for_admin=False) -> str:
     return txt
 
 
+def _over_split(r):
+    """'(oldin 30 daqiqa + keyin 1 soat)' — ikkalasi ham bo'lsa."""
+    b, a = r.get("ortiqcha_oldin", 0), r.get("ortiqcha_keyin", 0)
+    if b and a:
+        return f" (oldin {fmt_duration(b)} + keyin {fmt_duration(a)})"
+    if b:
+        return " (grafikdan oldin)"
+    if a:
+        return " (grafikdan keyin)"
+    return ""
+
+
 async def period_text(emp, day_from: str, day_to: str, title: str, for_admin=False) -> str:
     series = await _late_series(emp, day_from, day_to, for_bot=True)
     info, fine_total = _apply_fines(series)
@@ -421,11 +442,15 @@ async def period_text(emp, day_from: str, day_to: str, title: str, for_admin=Fal
     early_total = 0
     early_days = 0
     over_total = 0
+    over_sum = {"ortiqcha_oldin": 0, "ortiqcha_keyin": 0}
     lines = []
     for day, r, late in series:
         worked_days += 1
         over = r.get("ortiqcha_min", 0) if for_admin else 0
         over_total += over
+        if over:
+            for k in over_sum:
+                over_sum[k] += r.get(k, 0)
         worked_total += r["ishlangan_min"]
         late_total += late
         early = r.get("erta_min", 0)
@@ -439,7 +464,7 @@ async def period_text(emp, day_from: str, day_to: str, title: str, for_admin=Fal
         late_part = f"❗️Kech qolish {late} daqiqa" if late > 0 else ""
         over_part = f" 🏃Vaqtli ketish {fmt_duration(early)}" if early > 0 else ""
         if over > 0:
-            over_part += f" ✅Ortiqcha {fmt_duration(over)}"
+            over_part += f" ✅Ortiqcha {fmt_duration(over)}{_over_split(r)}"
         lines.append(f"{uz_date(day)} {kirish}-{chiqish} | "
                      f"{fmt_duration(r['ishlangan_min'])}{late_part}{over_part}")
 
@@ -451,7 +476,7 @@ async def period_text(emp, day_from: str, day_to: str, title: str, for_admin=Fal
         f"⏱ Ishlagan vaqt: {fmt_duration(worked_total)}\n"
     )
     if for_admin and over_total > 0:
-        summary += f"✅ Ortiqcha ishlangan: {fmt_duration(over_total)}\n"
+        summary += f"✅ Ortiqcha ishlangan: {fmt_duration(over_total)}{_over_split(over_sum)}\n"
     if emp["count_late"] and (late_total or db.has_schedule(emp) or emp.get("week_sched")):
         summary += (f"⏰ Kech qolish vaqti: {fmt_duration(late_total)}\n"
                     f"🔴 Kech qolgan kun: {late_days} kun\n"
@@ -546,7 +571,7 @@ async def build_period_excel(employees, day_from, day_to, title):
                       "Ishlangan vaqt", "Kechikish (daqiqa)", "Vaqtli ketish (daqiqa)",
                       "Ortiqcha (daqiqa)", "Jarima (so'm)"])
 
-        early_total = early_days = over_total = 0
+        early_total = early_days = over_total = over_b = over_a = 0
         # Oldindan belgilangan dars kunlari (FaceID qaydi hali bo'lmasa ham qator chiqadi)
         lesson_days = await db.lesson_days_in_range(emp, day_from, day_to)
         by_day = {day: (r, late) for day, r, late in series}
@@ -565,6 +590,8 @@ async def build_period_excel(employees, day_from, day_to, title):
             early_total += early
             over = r.get("ortiqcha_min", 0)
             over_total += over
+            over_b += r.get("ortiqcha_oldin", 0)
+            over_a += r.get("ortiqcha_keyin", 0)
             if early > 0:
                 early_days += 1
             if late > 0:
@@ -595,7 +622,9 @@ async def build_period_excel(employees, day_from, day_to, title):
         sheet.append(["Jami kechikish (daqiqa)", late_total])
         sheet.append(["Vaqtli ketgan kun", early_days])
         sheet.append(["Jami vaqtli ketish (daqiqa)", early_total])
-        sheet.append(["Ortiqcha ishlangan", fmt_duration(over_total)])
+        sheet.append(["Ortiqcha ishlangan (jami)", fmt_duration(over_total)])
+        sheet.append(["  — grafikdan oldin", fmt_duration(over_b)])
+        sheet.append(["  — grafikdan keyin", fmt_duration(over_a)])
         sheet.append(["Jami jarima (so'm)", fine_total if emp["count_late"] else 0])
 
         # sarlavha (2-qator) bezaklari
